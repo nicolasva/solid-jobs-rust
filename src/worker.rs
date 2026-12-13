@@ -1,0 +1,354 @@
+use crate::backend::Claim;
+use crate::client::Client;
+use crate::error::{Error, TaskError};
+use crate::executor::Executor;
+use crate::failure::{decide, Outcome};
+use crate::instrumentation::{emit, Event, Notification};
+use crate::registry::Registry;
+use crate::task::Context;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Counters shared by all workers of a conductor.
+#[derive(Default)]
+pub struct Counters {
+    pub processed: AtomicU64,
+    pub failed: AtomicU64,
+}
+
+/// What a worker does next, as decided by [`Heartbeat::take`].
+pub(crate) enum Take {
+    Job(Arc<Claim>),
+    /// The reserve is empty and this worker was chosen to refill it.
+    Refill,
+    /// Empty, and another worker is already refilling.
+    Wait,
+}
+
+#[derive(Default)]
+struct Reserve {
+    /// Reserved jobs not started yet, shared by every worker of the conductor.
+    buffered: VecDeque<Arc<Claim>>,
+    /// Job running on each worker (indexed by worker id).
+    running: Vec<Option<Arc<Claim>>>,
+    refilling: bool,
+    /// The last refill found nothing: no early top-up until the reserve has run dry.
+    dry: bool,
+}
+
+/// Shared reserve of prefetched claims plus the thread that keeps all their leases alive.
+/// Any idle worker takes the next job, so a slow job never holds up the ones queued behind it.
+#[derive(Default)]
+pub(crate) struct Heartbeat {
+    reserve: Mutex<Reserve>,
+    filled: Condvar,
+}
+
+impl Heartbeat {
+    /// Marks the previous job of `worker` as finished and hands out the next one.
+    /// `low` is the buffer level under which a worker tops the reserve up before it runs dry.
+    fn take(&self, worker: usize, low: usize) -> Take {
+        let mut r = self.reserve.lock().unwrap();
+        if r.running.len() <= worker {
+            r.running.resize(worker + 1, None);
+        }
+        r.running[worker] = None;
+        if r.buffered.len() <= low && !r.refilling && !r.dry && !r.buffered.is_empty() {
+            r.refilling = true;
+            return Take::Refill;
+        }
+        if let Some(claim) = r.buffered.pop_front() {
+            r.running[worker] = Some(claim.clone());
+            return Take::Job(claim);
+        }
+        if r.refilling {
+            Take::Wait
+        } else {
+            r.refilling = true;
+            Take::Refill
+        }
+    }
+
+    /// Ends a refill (also when it found nothing or failed) and wakes the waiting workers.
+    fn fill(&self, claims: Vec<Claim>) {
+        let mut r = self.reserve.lock().unwrap();
+        r.dry = claims.is_empty();
+        r.buffered.extend(claims.into_iter().map(Arc::new));
+        r.refilling = false;
+        drop(r);
+        self.filled.notify_all();
+    }
+
+    fn buffered(&self) -> usize {
+        self.reserve.lock().unwrap().buffered.len()
+    }
+
+    fn wait_for_fill(&self, timeout: Duration) {
+        let r = self.reserve.lock().unwrap();
+        if r.buffered.is_empty() && r.refilling {
+            let _ = self.filled.wait_timeout(r, timeout).unwrap();
+        }
+    }
+
+    fn clear(&self, worker: usize) {
+        if let Some(slot) = self.reserve.lock().unwrap().running.get_mut(worker) {
+            *slot = None;
+        }
+    }
+
+    fn drain(&self) -> Vec<Arc<Claim>> {
+        self.reserve.lock().unwrap().buffered.drain(..).collect()
+    }
+
+    pub(crate) fn run(&self, client: &Client, stop: &AtomicBool) {
+        let interval = Duration::from_millis((client.backend.lease_ms() / 3).max(50) as u64);
+        let tick = (interval / 4).clamp(Duration::from_millis(5), Duration::from_millis(100));
+        let mut last = Instant::now();
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(tick);
+            if last.elapsed() < interval {
+                continue;
+            }
+            last = Instant::now();
+            let claims: Vec<Arc<Claim>> = {
+                let r = self.reserve.lock().unwrap();
+                r.running.iter().flatten().chain(r.buffered.iter()).cloned().collect()
+            };
+            for claim in claims {
+                match client.backend.extend_lease(&claim) {
+                    Ok(_) => {}
+                    // Settled or reclaimed since the snapshot: nothing left to keep alive.
+                    Err(e) if e.is_stale_reservation() => {}
+                    Err(e) => eprintln!("solid-jobs heartbeat: lease extension failed for {}: {e}", claim.id),
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct Worker {
+    pub id: usize,
+    pub client: Client,
+    pub registry: Arc<Registry>,
+    pub stop: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub interrupted: Arc<AtomicBool>,
+    pub counters: Arc<Counters>,
+    pub heartbeat: Arc<Heartbeat>,
+}
+
+impl Worker {
+    pub(crate) fn run(&self) {
+        let config = self.client.config.clone();
+        let weighted = config.weighted_channels();
+        let mut cursor = self.id % weighted.len().max(1);
+        // Acknowledgements go out together, but never held back long enough to threaten a lease.
+        let max_ack_delay = Duration::from_millis((self.client.backend.lease_ms() / 10).clamp(1, 100) as u64);
+        let ack_batch = config.prefetch;
+        // `prefetch` is per worker: the shared reserve holds one batch for each of them.
+        let reserve_size = (config.prefetch * config.concurrency).min(1000);
+        let low = if reserve_size >= 8 { reserve_size / 4 } else { 0 };
+        let mut acks: Vec<Arc<Claim>> = Vec::new();
+        let mut acks_since = Instant::now();
+        while !self.stop.load(Ordering::Acquire) {
+            if self.paused.load(Ordering::Acquire) {
+                self.heartbeat.clear(self.id);
+                self.flush_acks(&mut acks);
+                std::thread::sleep(config.idle_sleep);
+                continue;
+            }
+            match self.heartbeat.take(self.id, low) {
+                Take::Job(claim) => {
+                    if self.process(&claim) {
+                        if acks.is_empty() {
+                            acks_since = Instant::now();
+                        }
+                        acks.push(claim);
+                    }
+                    if acks.len() >= ack_batch || acks_since.elapsed() >= max_ack_delay {
+                        self.flush_acks(&mut acks);
+                    }
+                }
+                Take::Refill => {
+                    self.flush_acks(&mut acks);
+                    let order = self.channel_order(&weighted, &mut cursor);
+                    let want = reserve_size.saturating_sub(self.heartbeat.buffered()).max(1);
+                    match self.claim_next(&order, want) {
+                        Ok(claims) if claims.is_empty() => {
+                            self.heartbeat.fill(claims);
+                            if self.heartbeat.buffered() == 0 {
+                                std::thread::sleep(config.idle_sleep);
+                            }
+                        }
+                        Ok(claims) => self.heartbeat.fill(claims),
+                        Err(e) => {
+                            self.heartbeat.fill(Vec::new());
+                            eprintln!("solid-jobs worker {}: claim failed: {e}", self.id);
+                            std::thread::sleep(config.idle_sleep.max(Duration::from_millis(200)));
+                        }
+                    }
+                }
+                Take::Wait => {
+                    self.flush_acks(&mut acks);
+                    self.heartbeat.wait_for_fill(config.idle_sleep);
+                }
+            }
+        }
+        self.heartbeat.clear(self.id);
+        self.flush_acks(&mut acks);
+        // Prefetched jobs that never started go back right away instead of waiting for their lease.
+        for claim in self.heartbeat.drain() {
+            let _ = self.client.backend.retry(&claim, Some(Duration::ZERO));
+        }
+    }
+
+    fn flush_acks(&self, acks: &mut Vec<Arc<Claim>>) {
+        if acks.is_empty() {
+            return;
+        }
+        let results = self.client.backend.ack_batch(acks);
+        for (claim, result) in acks.drain(..).zip(results) {
+            if self.settled(&claim, result) {
+                self.notify(Event::Acknowledged, &claim, |_| {});
+            }
+        }
+    }
+
+    fn channel_order(&self, weighted: &[String], cursor: &mut usize) -> Vec<String> {
+        use crate::config::ChannelOrder::*;
+        let config = &self.client.config;
+        let names: Vec<String> = config.channels.iter().map(|c| c.name.clone()).collect();
+        match config.channel_order {
+            Priority => names,
+            Weighted | Shuffle => {
+                if weighted.is_empty() {
+                    return names;
+                }
+                let start = if config.channel_order == Shuffle { fastrand::usize(..weighted.len()) } else { *cursor };
+                *cursor = (*cursor + 1) % weighted.len();
+                let mut seen: Vec<String> = Vec::new();
+                for i in 0..weighted.len() {
+                    let name = &weighted[(start + i) % weighted.len()];
+                    if !seen.contains(name) {
+                        seen.push(name.clone());
+                    }
+                }
+                seen
+            }
+        }
+    }
+
+    fn claim_next(&self, order: &[String], max: usize) -> crate::error::Result<Vec<Claim>> {
+        for channel in order {
+            let claims = self.client.backend.claim_batch(channel, max)?;
+            if !claims.is_empty() {
+                return Ok(claims);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn notify(&self, event: Event, claim: &Claim, f: impl FnOnce(&mut Notification)) {
+        let mut n = Notification::new(event, &claim.envelope);
+        n.attempt = Some(claim.attempt);
+        n.worker_id = Some(self.id);
+        f(&mut n);
+        emit(&self.client.config.subscribers, n);
+    }
+
+    /// Runs the task. Returns true when it succeeded and the claim still has to be acknowledged.
+    fn process(&self, claim: &Claim) -> bool {
+        self.notify(Event::Reserved, claim, |_| {});
+        self.notify(Event::Started, claim, |_| {});
+        let started = Instant::now();
+        let ctx = Context::with_flag(claim.envelope.clone(), self.interrupted.clone());
+        let executor = Executor::new(&self.client.config, &self.registry);
+
+        let result = executor.execute(&claim.envelope, &ctx);
+        let duration = started.elapsed().as_secs_f64();
+        self.counters.processed.fetch_add(1, Ordering::Relaxed);
+
+        match result {
+            Ok(()) => {
+                self.notify(Event::Completed, claim, |n| n.duration = Some(duration));
+                true
+            }
+            Err(error) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                self.notify(Event::Failed, claim, |n| {
+                    n.duration = Some(duration);
+                    n.error_class = Some(error_class(&error));
+                    n.error_message = Some(error.to_string());
+                });
+                self.fail(claim, &error);
+                false
+            }
+        }
+    }
+
+    fn fail(&self, claim: &Claim, error: &TaskError) {
+        let config = &self.client.config;
+        let entry = self.registry.get(&claim.envelope.task);
+        let decision = entry.and_then(|e| (e.retry_delay)(claim.attempt, error, &claim.envelope));
+        // An unknown or invalid task can never succeed: do not burn retries on it.
+        let permanent = entry.is_none() || matches!(error.downcast_ref::<Error>(), Some(Error::InvalidJob(_)));
+        let outcome = if permanent {
+            Outcome::Dead { run_final_callback: false }
+        } else {
+            decide(config, &claim.envelope, claim.attempt, decision)
+        };
+        match outcome {
+            Outcome::Retry(delay) => {
+                let settled = self.client.backend.retry(claim, Some(delay));
+                if self.settled(claim, settled) {
+                    self.notify(Event::RetryScheduled, claim, |n| n.duration = Some(delay.as_secs_f64()));
+                }
+            }
+            Outcome::Dead { run_final_callback } => {
+                if run_final_callback {
+                    if let Some(entry) = entry {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            (entry.after_final_failure)(&claim.envelope, error)
+                        }));
+                        if result.is_err() {
+                            eprintln!("solid-jobs worker {}: after_final_failure panicked for {}", self.id, claim.id);
+                        }
+                    }
+                }
+                let settled = self.client.backend.fail(claim);
+                if self.settled(claim, settled) {
+                    self.notify(Event::Dead, claim, |n| {
+                        n.error_class = Some(error_class(error));
+                        n.error_message = Some(error.to_string());
+                    });
+                }
+            }
+        }
+    }
+
+    /// Stale reservations mean another worker owns the job; connection errors leave
+    /// the job to be redelivered once its lease expires.
+    fn settled(&self, claim: &Claim, result: crate::error::Result<()>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(e) if e.is_stale_reservation() => {
+                eprintln!("solid-jobs worker {}: reservation of {} is stale, ignoring: {e}", self.id, claim.id);
+                false
+            }
+            Err(e) => {
+                eprintln!("solid-jobs worker {}: could not settle {}: {e}", self.id, claim.id);
+                false
+            }
+        }
+    }
+}
+
+fn error_class(error: &TaskError) -> String {
+    match error.downcast_ref::<Error>() {
+        Some(Error::InvalidJob(_)) => "InvalidJob".into(),
+        Some(Error::UnknownTask(_)) => "UnknownTask".into(),
+        _ => "TaskError".into(),
+    }
+}

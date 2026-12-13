@@ -1,0 +1,132 @@
+use crate::backend::{Backend, MemoryBackend, NewJob, SolidEngineBackend};
+use crate::envelope::{now_ms, Envelope};
+use crate::error::Result;
+use crate::instrumentation::{emit, Event, Notification};
+use crate::interceptor::{run_chain, Publication};
+use crate::options::SubmitOptions;
+use crate::task::Task;
+use crate::Config;
+use std::sync::Arc;
+
+/// Result of a publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enqueued {
+    pub id: String,
+    /// The id already existed on the backend: nothing was queued.
+    pub duplicate: bool,
+}
+
+/// Publishes tasks. Cheap to clone; share one per process.
+#[derive(Clone)]
+pub struct Client {
+    pub(crate) config: Arc<Config>,
+    pub(crate) backend: Arc<dyn Backend>,
+}
+
+impl Client {
+    /// Connects to the backend named by `config.url`.
+    pub fn connect(config: Config) -> Result<Self> {
+        config.validate()?;
+        let backend: Arc<dyn Backend> = if config.url.starts_with("memory://") {
+            Arc::new(MemoryBackend::new(config.lease_ms))
+        } else {
+            Arc::new(SolidEngineBackend::connect(
+                &config.url,
+                config.auth_token.clone(),
+                config.channel_ids.clone(),
+                config.lease_ms,
+                config.request_timeout,
+            )?)
+        };
+        Ok(Self { config: Arc::new(config), backend })
+    }
+
+    pub fn with_backend(config: Config, backend: Arc<dyn Backend>) -> Result<Self> {
+        config.validate()?;
+        Ok(Self { config: Arc::new(config), backend })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn backend(&self) -> &Arc<dyn Backend> {
+        &self.backend
+    }
+
+    pub fn publish<T: Task>(&self, task: &T, options: &SubmitOptions) -> Result<Enqueued> {
+        let (job, run_at) = self.build(task, options)?;
+        self.dispatch(job, run_at)
+    }
+
+    pub fn publish_many<T: Task>(&self, tasks: &[T], options: &SubmitOptions) -> Result<Vec<Enqueued>> {
+        // Interceptors wrap each publication, so they keep the one-by-one path.
+        if !self.config.publish_interceptors.is_empty() || tasks.len() <= 1 {
+            return tasks.iter().map(|t| self.publish(t, options)).collect();
+        }
+        let jobs = tasks.iter().map(|t| self.build(t, options).map(|(job, _)| job)).collect::<Result<Vec<_>>>()?;
+        self.backend
+            .push_many(&jobs)
+            .into_iter()
+            .zip(&jobs)
+            .map(|(pushed, job)| {
+                let pushed = pushed?;
+                if !pushed.duplicate {
+                    emit(&self.config.subscribers, Notification::new(Event::Enqueued, &job.envelope));
+                }
+                Ok(Enqueued { id: pushed.id, duplicate: pushed.duplicate })
+            })
+            .collect()
+    }
+
+    fn build<T: Task>(&self, task: &T, options: &SubmitOptions) -> Result<(NewJob, Option<f64>)> {
+        let resolved = self.config.default_task_options.merge(&T::options()).merge(&options.task);
+        let now = now_ms();
+        let envelope = Envelope {
+            id: uuid::Uuid::new_v4().to_string(),
+            task: T::NAME.to_string(),
+            arguments: vec![serde_json::to_value(task)?],
+            channel: resolved.channel.clone().unwrap_or_else(|| "default".into()),
+            max_failures: resolved.max_failures,
+            retry_within: resolved.retry_within,
+            created_ms: now,
+            queued_ms: now,
+        };
+        envelope.validate()?;
+        // Bounded retries are also capped engine-side; a retry window is unbounded in attempts.
+        let max_attempts = match (resolved.max_failures, resolved.retry_within) {
+            (Some(n), None) => n.saturating_add(1),
+            _ => 0,
+        };
+        Ok((NewJob { envelope, run_at: options.run_at, priority: resolved.priority.unwrap_or(0), max_attempts }, options.run_at))
+    }
+
+    fn dispatch(&self, job: NewJob, run_at: Option<f64>) -> Result<Enqueued> {
+        let publication = Publication { envelope: &job.envelope, run_at };
+        let mut terminal = || -> Result<Enqueued> {
+            let pushed = self.backend.push(&job)?;
+            if !pushed.duplicate {
+                emit(&self.config.subscribers, Notification::new(Event::Enqueued, &job.envelope));
+            }
+            Ok(Enqueued { id: pushed.id, duplicate: pushed.duplicate })
+        };
+        run_chain(
+            &self.config.publish_interceptors,
+            &|interceptor, next| interceptor.around(&publication, next),
+            &mut terminal,
+        )
+    }
+
+    /// Cancels a job that has not finished (`Capability::Cancel`).
+    pub fn cancel(&self, id: &str) -> Result<()> {
+        self.backend.cancel(id)
+    }
+
+    pub fn stats(&self, channel: Option<&str>) -> Result<crate::backend::QueueStats> {
+        self.backend.stats(channel)
+    }
+
+    pub fn get_job(&self, id: &str) -> Result<crate::backend::JobInfo> {
+        self.backend.get_job(id)
+    }
+}

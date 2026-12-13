@@ -1,0 +1,31 @@
+[package]
+name = "solid-jobs"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+description = "SolidJobs for Rust: typed background tasks with at-least-once delivery on the SolidEngine job engine"
+repository = "https://github.com/nicolasva/solid-jobs-rust"
+readme = "README.md"
+keywords = ["jobs", "queue", "background", "scheduler", "worker"]
+categories = ["asynchronous", "concurrency"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+crc32fast = "1"
+fastrand = "2"
+ctrlc = { version = "3", features = ["termination"] }
+solid-engine-core = { version = "1.2", default-features = false }
+solid-engine-protocol = "1.2"
+
+[dev-dependencies]
+solid-engine-server = "1.2"
+
+[[bin]]
+name = "solid-jobs"
+path = "src/bin/solid-jobs.rs"
+
+[[example]]
+name = "worker"
+path = "examples/worker.rs"

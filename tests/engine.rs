@@ -97,18 +97,28 @@ impl Task for Panicky {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct AfterPanic;
+static AFTER_PANIC_RUNS: AtomicUsize = AtomicUsize::new(0);
+impl Task for AfterPanic {
+    const NAME: &'static str = "AfterPanic";
+    fn execute_task(self, _ctx: &Context) -> Result<(), TaskError> {
+        AFTER_PANIC_RUNS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[test]
 fn panics_are_failures_and_worker_survives() {
     let (_server, url) = start_engine();
     let client = Client::connect(config(&url)).unwrap();
-    let registry = Registry::new().register::<Panicky>().register::<Ok1>();
+    let registry = Registry::new().register::<Panicky>().register::<AfterPanic>();
     let conductor = Conductor::start(client.clone(), registry).unwrap();
     let id = Panicky.enqueue(&client).unwrap().id;
     wait_until("dead state", || client.get_job(&id).map(|j| j.state == JobState::Dead).unwrap_or(false));
     assert_eq!(PANIC_RUNS.load(Ordering::SeqCst), 1);
-    let before = OK_RUNS.load(Ordering::SeqCst);
-    Ok1 { n: 1000 }.enqueue(&client).unwrap();
-    wait_until("worker still alive", || OK_RUNS.load(Ordering::SeqCst) >= before + 1000);
+    AfterPanic.enqueue(&client).unwrap();
+    wait_until("worker still alive", || AFTER_PANIC_RUNS.load(Ordering::SeqCst) == 1);
     assert!(conductor.stop());
 }
 

@@ -7,6 +7,26 @@
 - `Config::prefetch(n)`: batched claiming (`ClaimBatch`) and grouped ACKs (`AckBatch`), requires solid-engine ≥ 1.2 (automatic fallback otherwise).
 - Reserve shared between workers (no head-of-line blocking); the heartbeat also extends prefetched jobs; on shutdown, jobs that have not started are returned.
 
+### Added
+
+- **Jobs in Redis, instead of SolidEngine**: `Config::new("redis://…")`. The keys, the documents and the scripts are those of SolidJobs for Ruby, Node.js and Python: their servers can share one Redis. A small Ruby process speaks to Redis, through the gem `solid-redis` 2.0. With SolidEngine alone, nothing changes and no Ruby is needed.
+- **Both at once, channel by channel**: `Config::backend` and `Config::channel_backend`, and on the command line `--backend`, `--redis-url`, `--engine-url` and `--channel-backend`. A server whose channels are in two different Redis does not start, and says why: it would never read the jobs of one of them.
+- `Client::catalog()`: the jobs in Redis (ready, planned, failed, discarded, held, quarantined), the counters and the servers, which can be paused and ended from there.
+- `Error::outcome_unknown()`: whether a request that failed may have been executed. A publication with this error may have stored its job.
+- `cli::run_with` and `cli::apply_args`, for a program with a configuration of its own.
+- `SIGTTIN`, and Ctrl-T on macOS, print what the server does.
+- For Redis: `Config::ruby_command`, `poll_interval`, `reliable_fetch`, `discarded`, `logger`, and the events `job.journaled`, `job.recovered`, `job.quarantined` and `job.promotion_blocked`.
+
+### Changed
+
+- A program that lists all variants of `Error` or `Event`, or that builds a `Notification` itself, has to add the new ones.
+- Ctrl-Z (`SIGTSTP`) pauses the server instead of suspending its process: it takes no more jobs, and ends those that run.
+- Without another address, the command line takes `REDIS_URL`, then `SOLID_ENGINE_URL`. It was an error.
+
+### Fixed
+
+- A signal while the server starts ends it properly. It killed the process.
+
 ## 0.1.0
 
 - First release: Rust port of `solid-jobs` for the SolidEngine backend (unix/tcp) and an in-memory backend.

@@ -10,6 +10,14 @@ pub enum Event {
     RetryScheduled,
     Acknowledged,
     Dead,
+    /// Stored in Redis. It comes with `Enqueued`, before a worker can take the job.
+    Journaled,
+    /// Given back to its channel: its server is gone (Redis).
+    Recovered,
+    /// Not readable as a job, and moved out of the way (Redis): see `quarantine_id`, `reason` and `source`.
+    Quarantined,
+    /// Due, but its channel is in another backend now, so it stays where it is (Redis): see `backend`, `source` and `due_at`.
+    PromotionBlocked,
 }
 
 impl Event {
@@ -24,6 +32,10 @@ impl Event {
             Event::RetryScheduled => "job.retry_scheduled",
             Event::Acknowledged => "job.acknowledged",
             Event::Dead => "job.dead",
+            Event::Journaled => "job.journaled",
+            Event::Recovered => "job.recovered",
+            Event::Quarantined => "job.quarantined",
+            Event::PromotionBlocked => "job.promotion_blocked",
         }
     }
 }
@@ -40,20 +52,38 @@ pub struct Notification {
     pub duration: Option<f64>,
     pub error_class: Option<String>,
     pub error_message: Option<String>,
+    pub quarantine_id: Option<String>,
+    /// Why it is no job, as a fixed code.
+    pub reason: Option<String>,
+    /// The key of Redis where it was, or where it stays.
+    pub source: Option<String>,
+    /// The name of the backend that has its channel now.
+    pub backend: Option<String>,
+    /// Unix seconds.
+    pub due_at: Option<f64>,
 }
 
 impl Notification {
     pub(crate) fn new(event: Event, envelope: &crate::Envelope) -> Self {
+        Self::about(event, envelope.id.clone(), envelope.channel.clone(), envelope.task.clone())
+    }
+
+    pub(crate) fn about(event: Event, job_id: String, queue: String, job_class: String) -> Self {
         Self {
             event,
-            job_id: envelope.id.clone(),
-            queue: envelope.channel.clone(),
-            job_class: envelope.task.clone(),
+            job_id,
+            queue,
+            job_class,
             attempt: None,
             worker_id: None,
             duration: None,
             error_class: None,
             error_message: None,
+            quarantine_id: None,
+            reason: None,
+            source: None,
+            backend: None,
+            due_at: None,
         }
     }
 }

@@ -2,7 +2,9 @@ use crate::error::{Error, Result};
 use crate::instrumentation::{Notification, Subscriber};
 use crate::interceptor::{ExecuteInterceptor, PublishInterceptor};
 use crate::options::TaskOptions;
-use std::collections::HashMap;
+use crate::redis::RedisUrl;
+use std::collections::{BTreeMap, HashMap};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,11 +37,51 @@ pub struct Channel {
     pub weight: u32,
 }
 
+/// Where a named backend is, see [`Config::backend`].
+#[derive(Clone)]
+pub struct BackendOptions {
+    /// Like [`Config::url`].
+    pub url: String,
+    /// For a SolidEngine. The one of the configuration is not sent to the named backends.
+    pub auth_token: Option<String>,
+}
+
+impl BackendOptions {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self { url: url.into(), auth_token: None }
+    }
+
+    pub fn auth_token(mut self, token: impl Into<String>) -> Self {
+        self.auth_token = Some(token.into());
+        self
+    }
+}
+
+impl<T: Into<String>> From<T> for BackendOptions {
+    fn from(url: T) -> Self {
+        Self::new(url)
+    }
+}
+
+/// How serious a message is, see [`Config::logger`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Warning,
+    Error,
+}
+
+type Logger = Arc<dyn Fn(Level, &str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Config {
-    /// `unix:///path/to.sock`, `tcp://host:port` or `memory://` (tests).
+    /// Where the jobs are: `unix:///path/to.sock` or `tcp://host:port` for a SolidEngine, `redis://host:port/database`,
+    /// `rediss://` or `redis+unix:///path/to.sock` for a Redis, `memory://` for tests.
     pub url: String,
     pub auth_token: Option<String>,
+    /// Other backends, by name.
+    pub backends: BTreeMap<String, BackendOptions>,
+    /// The channels whose jobs are in another backend than the one of `url`: channel -> name.
+    pub channel_backends: BTreeMap<String, String>,
     pub channels: Vec<Channel>,
     pub channel_order: ChannelOrder,
     /// Worker threads, one engine connection each.
@@ -56,6 +98,16 @@ pub struct Config {
     /// Jobs reserved per round trip (and acknowledged together). 1 = one job at a time, strict
     /// channel order. Prefetched jobs keep their lease alive but wait behind earlier ones.
     pub prefetch: usize,
+    /// The Ruby that has the gem `solid-redis`, for the jobs in Redis (default: `$SOLID_JOBS_RUBY`, or `ruby`).
+    pub ruby_command: Vec<String>,
+    /// How often a server looks for due jobs in Redis, on average.
+    pub poll_interval: Duration,
+    /// Redis keeps each job until it is finished, so that it is not lost with its server. Without it, a job costs less.
+    pub reliable_fetch: bool,
+    /// How many discarded jobs Redis keeps, and how long.
+    pub discarded_limit: usize,
+    pub discarded_retention: Duration,
+    pub(crate) logger: Option<Logger>,
     pub(crate) publish_interceptors: Vec<Arc<dyn PublishInterceptor>>,
     pub(crate) execute_interceptors: Vec<Arc<dyn ExecuteInterceptor>>,
     pub(crate) subscribers: Vec<Subscriber>,
@@ -66,6 +118,8 @@ impl Default for Config {
         Self {
             url: "memory://".into(),
             auth_token: None,
+            backends: BTreeMap::new(),
+            channel_backends: BTreeMap::new(),
             channels: vec![Channel { name: "default".into(), weight: 1 }],
             channel_order: ChannelOrder::Weighted,
             concurrency: 5,
@@ -78,6 +132,16 @@ impl Default for Config {
             request_timeout: Duration::from_secs(5),
             idle_sleep: Duration::from_millis(20),
             prefetch: 1,
+            ruby_command: std::env::var("SOLID_JOBS_RUBY")
+                .ok()
+                .map(|command| command.split_whitespace().map(str::to_string).collect())
+                .filter(|command: &Vec<String>| !command.is_empty())
+                .unwrap_or_else(|| vec!["ruby".into()]),
+            poll_interval: Duration::from_secs(5),
+            reliable_fetch: true,
+            discarded_limit: 10_000,
+            discarded_retention: Duration::from_secs(180 * 24 * 60 * 60),
+            logger: None,
             publish_interceptors: Vec::new(),
             execute_interceptors: Vec::new(),
             subscribers: Vec::new(),
@@ -92,6 +156,20 @@ impl Config {
 
     pub fn auth_token(mut self, token: impl Into<String>) -> Self {
         self.auth_token = Some(token.into());
+        self
+    }
+
+    /// Another place for jobs, next to the one of `url`: an address, or [`BackendOptions`].
+    ///
+    /// The backend of `url` also has a name: `redis`, `solid_engine` or `memory`.
+    pub fn backend(mut self, name: impl Into<String>, options: impl Into<BackendOptions>) -> Self {
+        self.backends.insert(name.into(), options.into());
+        self
+    }
+
+    /// The jobs of this channel are in the backend with this name.
+    pub fn channel_backend(mut self, channel: impl Into<String>, backend: impl Into<String>) -> Self {
+        self.channel_backends.insert(channel.into(), backend.into());
         self
     }
 
@@ -147,6 +225,53 @@ impl Config {
         self
     }
 
+    /// `["bundle", "exec", "ruby"]`
+    pub fn ruby_command<S: Into<String>>(mut self, command: impl IntoIterator<Item = S>) -> Self {
+        self.ruby_command = command.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    pub fn reliable_fetch(mut self, reliable: bool) -> Self {
+        self.reliable_fetch = reliable;
+        self
+    }
+
+    pub fn discarded(mut self, limit: usize, retention: Duration) -> Self {
+        self.discarded_limit = limit;
+        self.discarded_retention = retention;
+        self
+    }
+
+    /// Receives the messages about Redis, instead of the error output.
+    pub fn logger(mut self, logger: impl Fn(Level, &str) + Send + Sync + 'static) -> Self {
+        self.logger = Some(Arc::new(logger));
+        self
+    }
+
+    pub(crate) fn log(&self, level: Level, message: &str) {
+        match &self.logger {
+            // It belongs to the application, and it must not end a part of the server.
+            Some(logger) => drop(catch_unwind(AssertUnwindSafe(|| logger(level, message)))),
+            None => eprintln!("solid-jobs: {message}"),
+        }
+    }
+
+    /// The name of the backend of `url`.
+    pub(crate) fn default_backend(&self) -> &'static str {
+        if RedisUrl::is_one(&self.url) {
+            "redis"
+        } else if self.url.starts_with("memory://") {
+            "memory"
+        } else {
+            "solid_engine"
+        }
+    }
+
     pub fn use_publish_interceptor(mut self, interceptor: impl PublishInterceptor + 'static) -> Self {
         self.publish_interceptors.push(Arc::new(interceptor));
         self
@@ -175,6 +300,20 @@ impl Config {
         }
         if self.lease_ms == 0 {
             return Err(Error::Config("lease_ms must be positive".into()));
+        }
+        if self.poll_interval.is_zero() {
+            return Err(Error::Config("poll_interval must be positive".into()));
+        }
+        for url in self.backends.values().map(|backend| &backend.url).chain([&self.url]).filter(|url| RedisUrl::is_one(url)) {
+            RedisUrl::new(url)?;
+        }
+        let default = self.default_backend();
+        if self.backends.contains_key(default) {
+            return Err(Error::Config(format!("the name {default} belongs to the backend of the url")));
+        }
+        let unknown = |name: &&String| *name != default && !self.backends.contains_key(*name);
+        if let Some(name) = self.channel_backends.values().find(unknown) {
+            return Err(Error::Config(format!("a channel is in the backend {name}, which is not defined")));
         }
         Ok(())
     }

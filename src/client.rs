@@ -1,9 +1,11 @@
-use crate::backend::{Backend, MemoryBackend, NewJob, SolidEngineBackend};
+use crate::backend::{Backend, NewJob};
 use crate::envelope::{now_ms, Envelope};
 use crate::error::Result;
 use crate::instrumentation::{emit, Event, Notification};
 use crate::interceptor::{run_chain, Publication};
 use crate::options::SubmitOptions;
+use crate::redis::catalog::Catalog;
+use crate::routes::Routes;
 use crate::task::Task;
 use crate::Config;
 use std::sync::Arc;
@@ -21,29 +23,23 @@ pub struct Enqueued {
 pub struct Client {
     pub(crate) config: Arc<Config>,
     pub(crate) backend: Arc<dyn Backend>,
+    /// None with a backend that the application has made.
+    pub(crate) routes: Option<Arc<Routes>>,
 }
 
 impl Client {
-    /// Connects to the backend named by `config.url`.
+    /// Connects to the backend of `config.url`. The other ones (`config.backends`) are opened when they are first needed.
     pub fn connect(config: Config) -> Result<Self> {
         config.validate()?;
-        let backend: Arc<dyn Backend> = if config.url.starts_with("memory://") {
-            Arc::new(MemoryBackend::new(config.lease_ms))
-        } else {
-            Arc::new(SolidEngineBackend::connect(
-                &config.url,
-                config.auth_token.clone(),
-                config.channel_ids.clone(),
-                config.lease_ms,
-                config.request_timeout,
-            )?)
-        };
-        Ok(Self { config: Arc::new(config), backend })
+        let routes = Arc::new(Routes::new(&config));
+        let default = routes.default_store()?;
+        let backend = if routes.is_single() { default.backend() } else { routes.clone() };
+        Ok(Self { config: Arc::new(config), backend, routes: Some(routes) })
     }
 
     pub fn with_backend(config: Config, backend: Arc<dyn Backend>) -> Result<Self> {
         config.validate()?;
-        Ok(Self { config: Arc::new(config), backend })
+        Ok(Self { config: Arc::new(config), backend, routes: None })
     }
 
     pub fn config(&self) -> &Config {
@@ -66,16 +62,9 @@ impl Client {
         }
         let jobs = tasks.iter().map(|t| self.build(t, options).map(|(job, _)| job)).collect::<Result<Vec<_>>>()?;
         self.backend
-            .push_many(&jobs)
+            .publish_many(&jobs, &mut |job| self.announce(job))
             .into_iter()
-            .zip(&jobs)
-            .map(|(pushed, job)| {
-                let pushed = pushed?;
-                if !pushed.duplicate {
-                    emit(&self.config.subscribers, Notification::new(Event::Enqueued, &job.envelope));
-                }
-                Ok(Enqueued { id: pushed.id, duplicate: pushed.duplicate })
-            })
+            .map(|pushed| pushed.map(|pushed| Enqueued { id: pushed.id, duplicate: pushed.duplicate }))
             .collect()
     }
 
@@ -104,10 +93,7 @@ impl Client {
     fn dispatch(&self, job: NewJob, run_at: Option<f64>) -> Result<Enqueued> {
         let publication = Publication { envelope: &job.envelope, run_at };
         let mut terminal = || -> Result<Enqueued> {
-            let pushed = self.backend.push(&job)?;
-            if !pushed.duplicate {
-                emit(&self.config.subscribers, Notification::new(Event::Enqueued, &job.envelope));
-            }
+            let pushed = self.backend.publish(&job, &mut || self.announce(&job))?;
             Ok(Enqueued { id: pushed.id, duplicate: pushed.duplicate })
         };
         run_chain(
@@ -115,6 +101,26 @@ impl Client {
             &|interceptor, next| interceptor.around(&publication, next),
             &mut terminal,
         )
+    }
+
+    fn announce(&self, job: &NewJob) {
+        if self.config.subscribers.is_empty() {
+            return;
+        }
+        emit(&self.config.subscribers, Notification::new(Event::Enqueued, &job.envelope));
+        if self.routes.as_ref().is_some_and(|routes| routes.is_redis(routes.name_for(&job.envelope.channel))) {
+            emit(&self.config.subscribers, Notification::new(Event::Journaled, &job.envelope));
+        }
+    }
+
+    /// A look at the jobs in Redis: those of the default backend, or of the first other one that is a Redis.
+    pub fn catalog(&self) -> Result<Catalog> {
+        Catalog::new(self, None)
+    }
+
+    /// A look at the jobs in the Redis of a named backend.
+    pub fn catalog_of(&self, backend: &str) -> Result<Catalog> {
+        Catalog::new(self, Some(backend))
     }
 
     /// Cancels a job that has not finished (`Capability::Cancel`).

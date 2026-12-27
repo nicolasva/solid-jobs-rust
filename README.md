@@ -1,18 +1,33 @@
 # solid-jobs (Rust)
 
-Background jobs in Rust on top of [SolidEngine](../solid-engine): typed tasks, retries with backoff,
-lease-based delivery with fencing, interceptors and lifecycle events.
-It is the Rust equivalent of the Ruby gem [`solid-jobs`](../solid-jobs), with the same envelope format.
+Background jobs in Rust on top of Redis or of [SolidEngine](https://github.com/nicolasva/solid-engine), as you choose: typed
+tasks, retries with backoff, at-least-once delivery, interceptors and lifecycle events.
+It is the Rust version of the Ruby gem [`solid-jobs`](https://github.com/nicolasva/solid-jobs), with the same documents in Redis
+as the Ruby, [Node.js](https://github.com/nicolasva/solid-jobs-node) and
+[Python](https://github.com/nicolasva/solid-jobs-py) ones: their servers can share one Redis.
+
+**This crate does not speak to Redis itself.** A small Ruby process does (a *sidecar*, started and ended with your program),
+through the gem [`solid-redis`](https://rubygems.org/gems/solid-redis). SolidEngine is called directly, without Ruby.
+
+```
+[ Rust process ]
+   |-- worker threads --+--> Unix socket (0600) --> Ruby sidecar (solid-redis) --> Redis
+   |                    |        JSON lines
+   |                    |
+   |                    \--> Unix socket or TCP --> SolidEngine
+```
 
 ## Scope
 
 | | Ruby `solid-jobs` | `solid-jobs` Rust |
 |---|---|---|
-| SolidEngine backend (unix / tcp) | yes | yes |
+| Redis | yes | yes |
+| SolidEngine (unix / tcp) | yes | yes |
+| Both at once, channel by channel | yes | yes |
 | In-memory backend (tests) | yes (`Lab`) | yes (`memory://`, `Lab`) |
-| Redis backend | yes | **no** (out of scope) |
-| Node control, Catalog, Observations, Console | yes (Redis) | **no** |
-| Execution | Ractors | threads (one per worker) |
+| `Catalog`, remote control of the servers | yes (Redis) | yes (Redis) |
+| Observations, Console, `IntegrityCheck`, Rails | yes | **no** |
+| Execution | Ractors | threads |
 
 ## Installation
 
@@ -21,6 +36,9 @@ It is the Rust equivalent of the Ruby gem [`solid-jobs`](../solid-jobs), with th
 solid-jobs = "0.1"
 serde = { version = "1", features = ["derive"] }
 ```
+
+- For Redis: a Redis server, Ruby 3.2 or later, and `gem install solid-redis` (**2.0** or later).
+- For SolidEngine: a SolidEngine server. Neither Redis nor Ruby is needed then.
 
 ## Defining a task
 
@@ -54,12 +72,15 @@ impl Task for SendEmail {
 ## Publishing
 
 ```rust
-let client = solid_jobs::Client::connect(solid_jobs::Config::new("unix:///tmp/solid.sock"))?;
+let client = solid_jobs::Client::connect(solid_jobs::Config::new("redis://127.0.0.1:6379/0"))?;
 SendEmail { to: "a@b.c".into() }.enqueue(&client)?;
 SendEmail { to: "a@b.c".into() }.enqueue_after(&client, std::time::Duration::from_secs(60))?;
 ```
 
 Resolved options: `Config` defaults < `Task::options()` < `SubmitOptions` (via `with_options`).
+
+With Redis, a program in another language can publish the job or run it, if its task has the same name: `NAME` is the name of the
+class for Ruby and Node.js, and `module.Class` for Python. There, `execute_task` gets one argument, with the fields of the struct.
 
 ## Running
 
@@ -73,18 +94,86 @@ conductor.stop(); // graceful shutdown, waits up to `shutdown_timeout`
 Or via the CLI, with your tasks compiled into your binary (see `examples/worker.rs`):
 
 ```
-SOLID_JOBS_URL=unix:///tmp/solid.sock cargo run --example worker -- \
+SOLID_JOBS_URL=redis://127.0.0.1:6379/0 cargo run --example worker -- \
   --concurrency 8 --channel critical,5 --channel default --channel-order weighted
 ```
 
 Options: `--url`, `--concurrency`, `--channel name[,weight]`, `--channel-order weighted|priority|shuffle`,
-`--lease-ms`, `--shutdown-timeout`, `--auth-token` (env `SOLID_JOBS_URL`, `SOLID_JOBS_AUTH_TOKEN`).
+`--lease-ms`, `--shutdown-timeout`, `--auth-token` (env `SOLID_JOBS_URL`, `SOLID_JOBS_AUTH_TOKEN`), and for two backends
+`--backend redis|solid_engine`, `--redis-url`, `--engine-url`, `--channel-backend channel=name` (env `REDIS_URL`,
+`SOLID_ENGINE_URL`).
+
+| Signal | |
+|---|---|
+| `SIGTERM`, `SIGINT`, `SIGHUP` | graceful shutdown. A second one changes nothing: `foreman`, for instance, sends two for one Ctrl-C |
+| `SIGTSTP` | takes no more jobs, and ends those that run |
+| `SIGTTIN` (on macOS also Ctrl-T) | prints the counters, and the jobs from Redis that run |
+
+Exit status: 0, or 1 if a job did not end in time or if the server could not start, or 2 for a wrong option.
+`cli::run_with(config, arguments, registry)` starts from a configuration of your own: interceptors, subscribers, backends.
+
+## Redis or SolidEngine
+
+Your tasks do not change: the address says where the jobs are.
+
+| `Config::new(…)` | |
+|---|---|
+| `redis://[user:password@]host[:port][/database]`, `rediss://…`, `redis+unix:///path.sock[?db=1]` | Redis |
+| `unix:///path.sock`, `tcp://host:port` (with `auth_token`) | SolidEngine |
+| `memory://` | this process, for tests |
+
+Both can work side by side, **channel by channel**, for instance to move from one to the other:
+
+```rust
+let config = Config::new("redis://127.0.0.1:6379/0")
+    .channels([("critical", 3), ("default", 1), ("bulk", 1)])
+    .backend("engine", "unix:///var/run/solidengine.sock")
+    .channel_backend("default", "engine")
+    .channel_backend("bulk", "engine"); // `critical` stays in Redis
+```
+
+```
+worker --redis-url redis://127.0.0.1:6379/0 --engine-url unix:///var/run/solidengine.sock \
+  --channel critical,3 --channel default --channel bulk \
+  --channel-backend default=solid_engine --channel-backend bulk=solid_engine
+```
+
+The server then starts `concurrency` workers for Redis and `concurrency` workers for SolidEngine.
+
+A program can also publish to another Redis (`.backend("reports", "redis://…")`), but a server only reads one. If its channels are
+in two of them, it does not start, and says why, instead of letting the jobs of the other one wait for ever.
+
+| | Redis | SolidEngine |
+|---|---|---|
+| At least once, retries, planned jobs | yes | yes |
+| Recovery after a crash | 10 to 25 s on the same host, about a minute otherwise | at the end of the lease, 30 s by default |
+| A job id that exists already is not queued again | no | yes |
+| `get_job`, `cancel`, `stats` | no, see `Catalog` | yes |
+| `Catalog`: discarded jobs, counters, servers | yes | no: the engine keeps its dead jobs itself |
+| `priority`, `lease_ms`, `prefetch`, `idle_sleep` | no effect | yes |
+| Durability | as Redis is configured | as the engine is started: `memory`, `balanced` or `strict` |
+
+**Another backend for a channel does not move its jobs.** Let a server empty the old one, then change the programs that publish,
+then the servers. Planned and failed jobs stay in Redis: when one of them is due and its channel has moved away, the scheduler holds
+it (event `job.promotion_blocked`, and a warning once per minute). `requeue` publishes it in the new place:
+
+```rust
+for job in client.catalog()?.held()? {
+    job.requeue()?;
+}
+```
 
 ## Configuration
 
-`Config::new(url)`: `concurrency` (5), `shutdown_timeout` (25 s), `lease_ms` (30,000), `channels`,
-`channel_order`, `retry_delays(base, max)` (15 s / 3600 s), `request_timeout`, `idle_sleep`,
-`channel_id(name, id)`, `use_publish_interceptor`, `use_execute_interceptor`, `subscribe`,
+`Config::new(url)`: `concurrency` (5), `shutdown_timeout` (25 s), `channels`, `channel_order`, `retry_delays(base, max)`
+(15 s / 3600 s), `backend(name, address)`, `channel_backend(channel, name)`, `use_publish_interceptor`,
+`use_execute_interceptor`, `subscribe`.
+
+Only for Redis: `ruby_command` (the Ruby that has the gem, for instance `["bundle", "exec", "ruby"]`; by default the environment
+variable `SOLID_JOBS_RUBY`, or `ruby`), `poll_interval` (5 s: how often a server looks for due jobs), `reliable_fetch` (true),
+`discarded(limit, retention)` (10,000 jobs, 180 days), `logger` (instead of the error output).
+
+Only for SolidEngine: `auth_token`, `lease_ms` (30,000), `request_timeout`, `idle_sleep`, `channel_id(name, id)`,
 `prefetch(n)` (1 by default: one job per round trip, strict channel order; 100 recommended for throughput).
 
 With `prefetch(n)`, the conductor keeps a **shared reserve** of `n × concurrency` jobs claimed at once
@@ -94,28 +183,107 @@ the reserve. The heartbeat extends all jobs in the reserve and those in progress
 are returned immediately. A grouped ACK never waits more than 100 ms or more than `lease_ms / 10`. With an older engine without batch requests, the client automatically
 falls back to one job per request.
 
-URL: `unix:///path.sock`, `tcp://host:port` (with `auth_token`) or `memory://`.
-
 ## Delivery semantics
 
-- **At least once**: a claimed job whose worker disappears is redelivered when the lease expires.
-  Tasks must be idempotent.
-- The lease is extended every `lease_ms / 3` while the task is running.
-- **Fencing**: an ack/nack for a stale claim is rejected by the engine and ignored (logged) by the worker.
+- **At least once**, never exactly once. Tasks must be idempotent.
 - Failures: at most `max_failures` retries (or a `retry_within` window in seconds), capped exponential backoff
-  with jitter. An unknown task, or one with invalid arguments, goes straight to `dead`.
+  with jitter.
 - A panic in a task is an ordinary failure; the worker keeps going.
+
+With SolidEngine:
+
+- A claimed job whose worker disappears is redelivered when the lease expires. The lease is extended every `lease_ms / 3` while the
+  task is running.
+- **Fencing**: an ack/nack for a stale claim is rejected by the engine and ignored (logged) by the worker.
+- An unknown task, or one with invalid arguments, goes straight to `dead`.
 - The engine channel is `crc32(name) % 65535 + 1`, unless set with `channel_id`.
+
+With Redis:
+
+- The keys (`solid_jobs:*`) and the scripts are those of the other languages. A job stays in the list of its worker until it is
+  finished, and only the worker that holds it can finish it.
+- An unknown task, or one with invalid arguments, is tried again like any failure: a server of another version or of another
+  language may know it.
+- A finished job does not run again because Redis is away: its worker repeats the acknowledgement until Redis accepts it, and takes
+  no other job meanwhile.
+- **What is no job** (truncated JSON, no `id`...) is set aside byte for byte, and does not hold up the others. See
+  `Catalog::quarantined`.
+
+### When a server disappears (Redis)
+
+Each server beats every 5 seconds, and Redis forgets a beat after 60. The scheduler of each server watches how long the others have
+been silent. It gives the jobs of a server back to their channels when this server
+
+- has been silent for 60 seconds,
+- or for 15 seconds, and its process is no longer on this host.
+
+After a crash, the jobs thus come back within 10 to 25 seconds if another server runs on the same host, and within about a minute
+otherwise. A normal stop does not wait: the server gives its jobs back itself. Only Redis measures the silence: the clocks of the
+hosts do not matter. And no server judges the others before its own beats have reached Redis for 15 seconds.
+
+Silence is no proof. A server that still lives is taken for dead, and its jobs run twice, if it alone cannot reach Redis for more
+than a minute, if its machine sleeps that long, or if it is silent for 15 seconds and shares its host name with another container.
+Give each container its own host name, as Docker and Kubernetes do.
+
+### When the reply of Redis is lost
+
+A write whose reply never came is not sent again behind your back: Redis may have run it. `enqueue` then returns an error with
+`outcome_unknown()`: **the job may be stored**, and it may run twice if you publish it again. If `outcome_unknown()` is false, it is
+not stored.
+
+```rust
+if let Err(error) = task.enqueue(&client) {
+    if error.outcome_unknown() { /* check, or publish again if the job may run twice */ }
+}
+```
+
+`enqueue_many` publishes in batches: an error concerns the jobs of its batch.
+
+### Stop
+
+All workers stop at once and share `shutdown_timeout`. The jobs that still run then see `ctx.interrupted()`, and have half a second
+to return. With Redis, one that returns an error goes back to its channel, and this counts as no failure. Rust cannot end a thread:
+if a job goes on, `stop()` returns false, and another server gives the job back once this process has ended.
+
+The sidecar ignores the signals and ends with its program: systemd, Heroku and Ctrl-C send them to all processes at once, and the
+last jobs could not be acknowledged otherwise.
+
+## Catalog
+
+`client.catalog()` shows the jobs in Redis, whichever language has published them:
+
+```rust
+let catalog = client.catalog()?;
+println!("{:?}", catalog.counters()?);
+for job in catalog.discarded().jobs()? {
+    println!("{} {}: {}", job.id(), job.task(), job.error().unwrap_or_default());
+    job.requeue()?;
+}
+for entry in catalog.quarantined()? {
+    println!("{}: {:?}", entry.reason(), entry.raw()); // then `entry.requeue(&corrected)` or `entry.delete()`
+}
+catalog.channel("bulk").pause()?;
+for node in catalog.nodes()? {
+    node.shutdown()?; // or `pause`; `running` lists its jobs
+}
+```
 
 ## Events
 
 `job.enqueued`, `job.reserved`, `job.started`, `job.completed`, `job.failed`, `job.retry_scheduled`,
 `job.acknowledged`, `job.dead` via `Config::subscribe`. Task arguments never appear in them.
+With Redis also `job.journaled`, `job.recovered`, `job.quarantined` and `job.promotion_blocked`.
 
 ## Tests
 
 `Lab::new(Config::new("memory://"), registry)` captures publications and runs jobs synchronously
 (`captured`, `execute_next`, `drain`).
+
+The tests of this crate need `redis-server`, and a Ruby with the gem `solid-redis`. Each one starts a Redis of its own:
+
+```
+gem install solid-redis && cargo test
+```
 
 ## Benchmark: solid-jobs (SolidEngine) vs apalis-redis
 

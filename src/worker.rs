@@ -345,7 +345,7 @@ impl Worker {
     }
 }
 
-fn error_class(error: &TaskError) -> String {
+pub(crate) fn error_class(error: &TaskError) -> String {
     match error.downcast_ref::<Error>() {
         Some(Error::InvalidJob(_)) => "InvalidJob".into(),
         Some(Error::UnknownTask(_)) => "UnknownTask".into(),

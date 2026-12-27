@@ -5,6 +5,7 @@ mod memory;
 mod solid_engine;
 
 pub use memory::MemoryBackend;
+pub use crate::redis::RedisBackend;
 pub use solid_engine::SolidEngineBackend;
 
 use crate::envelope::Envelope;
@@ -96,6 +97,25 @@ pub trait Backend: Send + Sync {
     /// Publishes several jobs, one result per job in order. The default publishes them one by one.
     fn push_many(&self, jobs: &[NewJob]) -> Vec<Result<Pushed>> {
         jobs.iter().map(|job| self.push(job)).collect()
+    }
+
+    /// Publishes a job, and calls `announce` once it is stored. A backend that can keep the job back meanwhile does so: its
+    /// events come before a worker takes it.
+    fn publish(&self, job: &NewJob, announce: &mut dyn FnMut()) -> Result<Pushed> {
+        let pushed = self.push(job)?;
+        if !pushed.duplicate {
+            announce();
+        }
+        Ok(pushed)
+    }
+
+    /// Like [`Self::publish`], with one result per job in order.
+    fn publish_many(&self, jobs: &[NewJob], announce: &mut dyn FnMut(&NewJob)) -> Vec<Result<Pushed>> {
+        let results = self.push_many(jobs);
+        for (job, _) in jobs.iter().zip(&results).filter(|(_, result)| matches!(result, Ok(pushed) if !pushed.duplicate)) {
+            announce(job);
+        }
+        results
     }
 
     /// Reserves up to `max` ready jobs of `channel` (empty: none ready).

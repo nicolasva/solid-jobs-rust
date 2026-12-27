@@ -33,7 +33,7 @@ through the gem [`solid-redis`](https://rubygems.org/gems/solid-redis). SolidEng
 
 ```toml
 [dependencies]
-solid-jobs = "0.1"
+solid-jobs = "0.2"
 serde = { version = "1", features = ["derive"] }
 ```
 

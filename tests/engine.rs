@@ -3,11 +3,14 @@ use solid_engine_core::config::Config as EngineConfig;
 use solid_engine_server::Server;
 use solid_jobs::backend::JobState;
 use solid_jobs::{Client, Conductor, Config, Context, Registry, RetryDecision, Task, TaskError, TaskOptions};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn start_engine() -> (Server, String) {
-    let mut cfg = EngineConfig::default();
+    start_engine_with(EngineConfig::default())
+}
+
+fn start_engine_with(mut cfg: EngineConfig) -> (Server, String) {
     cfg.server.tcp_addr = Some("127.0.0.1:0".into());
     let server = Server::start(cfg).unwrap();
     let url = format!("tcp://{}", server.tcp_addr().unwrap());
@@ -207,7 +210,7 @@ impl Task for LeaseSlow {
     const NAME: &'static str = "LeaseSlow";
     fn execute_task(self, _ctx: &Context) -> Result<(), TaskError> {
         LEASE_SLOW_RUNS.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(300));
         Ok(())
     }
 }
@@ -215,8 +218,9 @@ impl Task for LeaseSlow {
 #[test]
 fn prefetched_jobs_keep_their_lease_while_waiting() {
     let (_server, url) = start_engine();
-    // 6 jobs x 100 ms on one worker: the last one waits ~500 ms, longer than the 300 ms lease.
-    let client = Client::connect(config(&url).concurrency(1).prefetch(6).lease_ms(300)).unwrap();
+    // 6 jobs x 300 ms on one worker: the last one waits ~1.5 s, longer than the 900 ms lease. A slow machine must not take
+    // a third of the lease away by itself.
+    let client = Client::connect(config(&url).concurrency(1).prefetch(6).lease_ms(900)).unwrap();
     let conductor = Conductor::start(client.clone(), Registry::new().register::<LeaseSlow>()).unwrap();
     for _ in 0..6 {
         LeaseSlow.enqueue(&client).unwrap();
@@ -224,6 +228,64 @@ fn prefetched_jobs_keep_their_lease_while_waiting() {
     wait_until("6 completions", || client.stats(None).map(|s| s.completed == 6).unwrap_or(false));
     assert!(conductor.stop());
     assert_eq!(LEASE_SLOW_RUNS.load(Ordering::SeqCst), 6, "a prefetched job was redelivered");
+}
+
+#[derive(Serialize, Deserialize)]
+struct Brief;
+impl Task for Brief {
+    const NAME: &'static str = "Brief";
+    fn execute_task(self, _ctx: &Context) -> Result<(), TaskError> {
+        Ok(())
+    }
+}
+
+/// Lasts until its test lets it end.
+#[derive(Serialize, Deserialize)]
+struct Lasting {
+    test: usize,
+}
+static LASTING_STARTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static LASTING_MAY_END: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+impl Task for Lasting {
+    const NAME: &'static str = "Lasting";
+    fn execute_task(self, _ctx: &Context) -> Result<(), TaskError> {
+        LASTING_STARTED[self.test].store(true, Ordering::SeqCst);
+        while !LASTING_MAY_END[self.test].load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+/// One worker that has claimed a brief job and a lasting one together, has done the first and runs the second.
+fn brief_then_lasting(test: usize) -> (Server, Client, String, Conductor) {
+    let mut cfg = EngineConfig::default();
+    cfg.engine.shards = 1; // the jobs of one shard are claimed together
+    let (server, url) = start_engine_with(cfg);
+    let config = config(&url).concurrency(1).prefetch(10).shutdown_timeout(Duration::from_millis(100));
+    let client = Client::connect(config).unwrap();
+    let brief = Brief.enqueue(&client).unwrap().id;
+    Lasting { test }.enqueue(&client).unwrap();
+    let conductor = Conductor::start(client.clone(), Registry::new().register::<Brief>().register::<Lasting>()).unwrap();
+    wait_until("the second job", || LASTING_STARTED[test].load(Ordering::SeqCst));
+    (server, client, brief, conductor)
+}
+
+/// It would run a second time if the next one lasted longer than its lease.
+#[test]
+fn the_acknowledgement_of_a_job_does_not_wait_for_the_end_of_the_next_one() {
+    let (_server, client, brief, conductor) = brief_then_lasting(0);
+    wait_until("the end of the first job", || client.get_job(&brief).is_ok_and(|job| job.state == JobState::Completed));
+    LASTING_MAY_END[0].store(true, Ordering::SeqCst);
+    assert!(conductor.stop());
+}
+
+#[test]
+fn a_stop_acknowledges_what_is_done_although_a_job_does_not_end() {
+    let (_server, client, brief, conductor) = brief_then_lasting(1);
+    assert!(!conductor.stop(), "the second job has ended");
+    assert_eq!(client.get_job(&brief).unwrap().state, JobState::Completed);
+    LASTING_MAY_END[1].store(true, Ordering::SeqCst);
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 [package]
 name = "solid-jobs"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "LGPL-3.0-or-later"
 description = "SolidJobs for Rust: typed background tasks with at-least-once delivery, on Redis or on the SolidEngine job engine"

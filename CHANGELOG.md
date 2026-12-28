@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+0.2.0 has no crate: its checks found the defect below, which 0.1.0 has too.
+
+### Fixed
+
+- **With `prefetch(n)`, a job no longer runs a second time because the next one lasts.** Its acknowledgement waited for
+  the end of the next job of the same worker. If that job lasted longer than the lease, 30 seconds by default,
+  SolidEngine delivered the first one again. An acknowledgement now waits for at most 100 ms, as the README says, and a
+  server that stops does not leave any behind.
+
 ## 0.2.0
 
 ### Added

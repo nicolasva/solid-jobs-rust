@@ -58,9 +58,9 @@ impl Conductor {
     fn start_workers(&mut self, client: Client, registry: &Arc<Registry>) -> Result<()> {
         let Self { stop, paused, interrupted, counters, .. } = &*self;
         let heartbeat = Arc::new(Heartbeat::default());
-        let handles = (0..client.config.concurrency)
+        let workers: Vec<_> = (0..client.config.concurrency)
             .map(|id| {
-                let worker = Worker {
+                Arc::new(Worker {
                     id,
                     client: client.clone(),
                     registry: registry.clone(),
@@ -69,9 +69,23 @@ impl Conductor {
                     interrupted: interrupted.clone(),
                     counters: counters.clone(),
                     heartbeat: heartbeat.clone(),
-                };
-                std::thread::Builder::new().name(format!("solid-jobs-{id}")).spawn(move || worker.run())
+                    done: Default::default(),
+                })
             })
+            .collect();
+        let handles = workers
+            .iter()
+            .cloned()
+            .map(|worker| {
+                std::thread::Builder::new().name(format!("solid-jobs-{}", worker.id)).spawn(move || worker.run())
+            })
+            // Without `prefetch`, no acknowledgement waits.
+            .chain((client.config.prefetch > 1).then(|| {
+                let (workers, client, stop) = (workers.clone(), client.clone(), stop.clone());
+                std::thread::Builder::new()
+                    .name("solid-jobs-acks".into())
+                    .spawn(move || Worker::flush_late_acks(&workers, &client, &stop))
+            }))
             .chain(std::iter::once({
                 let (client, stop, heartbeat) = (client.clone(), stop.clone(), heartbeat.clone());
                 std::thread::Builder::new().name("solid-jobs-heartbeat".into()).spawn(move || heartbeat.run(&client, &stop))

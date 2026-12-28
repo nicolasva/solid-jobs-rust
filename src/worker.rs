@@ -128,6 +128,14 @@ impl Heartbeat {
     }
 }
 
+/// Jobs that have succeeded, until their acknowledgements go out together.
+#[derive(Default)]
+pub(crate) struct Done {
+    claims: Vec<Arc<Claim>>,
+    /// Since when the first of them waits.
+    since: Option<Instant>,
+}
+
 pub(crate) struct Worker {
     pub id: usize,
     pub client: Client,
@@ -137,6 +145,7 @@ pub(crate) struct Worker {
     pub interrupted: Arc<AtomicBool>,
     pub counters: Arc<Counters>,
     pub heartbeat: Arc<Heartbeat>,
+    pub done: Mutex<Done>,
 }
 
 impl Worker {
@@ -144,35 +153,29 @@ impl Worker {
         let config = self.client.config.clone();
         let weighted = config.weighted_channels();
         let mut cursor = self.id % weighted.len().max(1);
-        // Acknowledgements go out together, but never held back long enough to threaten a lease.
-        let max_ack_delay = Duration::from_millis((self.client.backend.lease_ms() / 10).clamp(1, 100) as u64);
+        let max_ack_delay = max_ack_delay(&self.client);
         let ack_batch = config.prefetch;
         // `prefetch` is per worker: the shared reserve holds one batch for each of them.
         let reserve_size = (config.prefetch * config.concurrency).min(1000);
         let low = if reserve_size >= 8 { reserve_size / 4 } else { 0 };
-        let mut acks: Vec<Arc<Claim>> = Vec::new();
-        let mut acks_since = Instant::now();
         while !self.stop.load(Ordering::Acquire) {
             if self.paused.load(Ordering::Acquire) {
                 self.heartbeat.clear(self.id);
-                self.flush_acks(&mut acks);
+                self.flush_acks(1, max_ack_delay);
                 std::thread::sleep(config.idle_sleep);
                 continue;
             }
             match self.heartbeat.take(self.id, low) {
                 Take::Job(claim) => {
                     if self.process(&claim) {
-                        if acks.is_empty() {
-                            acks_since = Instant::now();
-                        }
-                        acks.push(claim);
+                        let mut done = self.done.lock().unwrap();
+                        done.since.get_or_insert_with(Instant::now);
+                        done.claims.push(claim);
                     }
-                    if acks.len() >= ack_batch || acks_since.elapsed() >= max_ack_delay {
-                        self.flush_acks(&mut acks);
-                    }
+                    self.flush_acks(ack_batch, max_ack_delay);
                 }
                 Take::Refill => {
-                    self.flush_acks(&mut acks);
+                    self.flush_acks(1, max_ack_delay);
                     let order = self.channel_order(&weighted, &mut cursor);
                     let want = reserve_size.saturating_sub(self.heartbeat.buffered()).max(1);
                     match self.claim_next(&order, want) {
@@ -191,27 +194,50 @@ impl Worker {
                     }
                 }
                 Take::Wait => {
-                    self.flush_acks(&mut acks);
+                    self.flush_acks(1, max_ack_delay);
                     self.heartbeat.wait_for_fill(config.idle_sleep);
                 }
             }
         }
         self.heartbeat.clear(self.id);
-        self.flush_acks(&mut acks);
+        self.flush_acks(1, max_ack_delay);
         // Prefetched jobs that never started go back right away instead of waiting for their lease.
         for claim in self.heartbeat.drain() {
             let _ = self.client.backend.retry(&claim, Some(Duration::ZERO));
         }
     }
 
-    fn flush_acks(&self, acks: &mut Vec<Arc<Claim>>) {
-        if acks.is_empty() {
-            return;
+    /// Acknowledges the jobs that have succeeded, if there are `enough` of them or if the first one has waited for `delay`.
+    fn flush_acks(&self, enough: usize, delay: Duration) {
+        let claims = {
+            let mut done = self.done.lock().unwrap();
+            let Some(since) = done.since else { return };
+            if done.claims.len() < enough && since.elapsed() < delay {
+                return;
+            }
+            done.since = None;
+            std::mem::take(&mut done.claims)
+        };
+        let results = self.client.backend.ack_batch(&claims);
+        for (claim, result) in claims.iter().zip(results) {
+            if self.settled(claim, result) {
+                self.notify(Event::Acknowledged, claim, |_| {});
+            }
         }
-        let results = self.client.backend.ack_batch(acks);
-        for (claim, result) in acks.drain(..).zip(results) {
-            if self.settled(&claim, result) {
-                self.notify(Event::Acknowledged, &claim, |_| {});
+    }
+
+    /// Acknowledges in time what the workers have done while they run their next job, which can last for hours. After a
+    /// stop, all of it: each worker then only has its last job to acknowledge.
+    pub(crate) fn flush_late_acks(workers: &[Arc<Worker>], client: &Client, stop: &AtomicBool) {
+        let half = max_ack_delay(client) / 2; // what is too young for one turn waits for the next one
+        loop {
+            std::thread::sleep(half);
+            let last = stop.load(Ordering::Acquire);
+            for worker in workers {
+                worker.flush_acks(if last { 1 } else { usize::MAX }, half);
+            }
+            if last {
+                return;
             }
         }
     }
@@ -343,6 +369,11 @@ impl Worker {
             }
         }
     }
+}
+
+/// Acknowledgements go out together, but never held back long enough to threaten a lease: nothing extends it any more.
+fn max_ack_delay(client: &Client) -> Duration {
+    Duration::from_millis((client.backend.lease_ms() / 10).clamp(1, 100) as u64)
 }
 
 pub(crate) fn error_class(error: &TaskError) -> String {

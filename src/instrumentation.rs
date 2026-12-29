@@ -18,6 +18,9 @@ pub enum Event {
     Quarantined,
     /// Due, but its channel is in another backend now, so it stays where it is (Redis): see `backend`, `source` and `due_at`.
     PromotionBlocked,
+    /// A part of the server has failed, and starts again: see `component` and `error_message`. The fields of the job are those
+    /// of the one that it had in progress, or empty.
+    Degraded,
 }
 
 impl Event {
@@ -36,6 +39,7 @@ impl Event {
             Event::Recovered => "job.recovered",
             Event::Quarantined => "job.quarantined",
             Event::PromotionBlocked => "job.promotion_blocked",
+            Event::Degraded => "worker.degraded",
         }
     }
 }
@@ -61,6 +65,8 @@ pub struct Notification {
     pub backend: Option<String>,
     /// Unix seconds.
     pub due_at: Option<f64>,
+    /// The part of the server that has failed, for instance `worker 0` or `scheduler`.
+    pub component: Option<String>,
 }
 
 impl Notification {
@@ -84,6 +90,7 @@ impl Notification {
             source: None,
             backend: None,
             due_at: None,
+            component: None,
         }
     }
 }

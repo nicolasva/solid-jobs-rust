@@ -30,7 +30,7 @@ mod value;
 pub mod catalog;
 
 pub use backend::RedisBackend;
-pub(crate) use server::{Server, Shared};
+pub(crate) use server::{Server, Shared, Signal};
 pub(crate) use url::RedisUrl;
 
 use std::os::fd::RawFd;

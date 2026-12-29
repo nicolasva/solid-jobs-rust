@@ -17,6 +17,7 @@ pub mod options;
 pub mod redis;
 pub mod registry;
 mod routes;
+mod supervision;
 pub mod task;
 pub mod worker;
 

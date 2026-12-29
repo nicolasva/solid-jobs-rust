@@ -9,14 +9,13 @@ use super::value::command;
 use super::{engine, heartbeat, keyspace};
 use crate::config::{Channel, Config, Level};
 use crate::error::Result;
-use crate::executor::panic_message;
 use crate::instrumentation::{emit, Event, Notification};
 use crate::registry::Registry;
 use crate::routes::Routes;
+use crate::supervision::keep;
 use crate::worker::Counters;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -212,8 +211,15 @@ impl Shared {
         self.running.lock().unwrap_or_else(PoisonError::into_inner).insert(worker, details);
     }
 
-    pub(crate) fn work_ends(&self, worker: usize) {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner).remove(&worker);
+    pub(crate) fn work_ends(&self, worker: usize) -> Option<String> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner).remove(&worker)
+    }
+
+    /// After a failure of `worker`: the job that it had in progress. Its claim is still there, and it takes it again.
+    pub(crate) fn work_failed(&self, worker: usize) -> Option<Notification> {
+        let details = Job::object(self.work_ends(worker)?.as_bytes()).ok()?;
+        let job = Job::object(details.raw("envelope")?.as_bytes()).ok()?;
+        Some(notification(Event::Degraded, &job, &details.text("channel")?))
     }
 
     pub(crate) fn running(&self) -> BTreeMap<usize, String> {
@@ -264,7 +270,9 @@ impl Server {
 
     fn spawn_all(&mut self) -> std::io::Result<()> {
         let shared = self.shared.clone();
-        self.heartbeat = Some(self.spawn("redis-heartbeat", move || heartbeat::run(&shared))?);
+        self.heartbeat = Some(self.spawn("redis-heartbeat", move || {
+            keep(&shared.config, "heartbeat", None, &shared.end, || heartbeat::run(&shared), || None)
+        })?);
         for worker in 0..self.shared.config.concurrency {
             let shared = self.shared.clone();
             shared.working.fetch_add(1, Ordering::AcqRel);
@@ -284,13 +292,7 @@ impl Server {
         let shared = self.shared.clone();
         self.scheduler = Some(self.spawn("redis-scheduler", move || {
             let mut scheduler = Scheduler::new(shared.clone());
-            while let Err(panic) = catch_unwind(AssertUnwindSafe(|| scheduler.run())) {
-                let message = format!("the scheduler failed, it starts again: {}", panic_message(panic));
-                shared.config.log(Level::Error, &message);
-                if shared.stop.wait(Duration::from_secs(1)) {
-                    return;
-                }
-            }
+            keep(&shared.config, "scheduler", None, &shared.stop, || scheduler.run(), || None)
         })?);
         Ok(())
     }

@@ -2,9 +2,10 @@ use crate::client::Client;
 use crate::config::Channel;
 use crate::envelope::now_secs;
 use crate::error::{Error, Result};
-use crate::redis::{Server, Shared};
+use crate::redis::{Server, Shared, Signal};
 use crate::registry::Registry;
 use crate::routes::{Comparison, Routes};
+use crate::supervision::keep;
 use crate::worker::{Counters, Heartbeat, Worker};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// Runs `config.concurrency` worker threads against each backend that has some of its channels.
 pub struct Conductor {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Signal>,
     paused: Arc<AtomicBool>,
     interrupted: Arc<AtomicBool>,
     counters: Arc<Counters>,
@@ -27,7 +28,7 @@ impl Conductor {
     pub fn start(client: Client, registry: Registry) -> Result<Self> {
         client.config.validate()?;
         let registry = Arc::new(registry);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Signal::default());
         let paused = Arc::new(AtomicBool::new(false));
         let interrupted = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
@@ -41,8 +42,8 @@ impl Conductor {
         });
         let mut conductor =
             Self { stop, paused, interrupted, counters, handles: Vec::new(), redis: redis.transpose()?, client };
-        for engine in engines {
-            if let Err(error) = conductor.start_workers(engine, &registry) {
+        for (name, engine) in engines {
+            if let Err(error) = conductor.start_workers(&name, engine, &registry) {
                 conductor.stop();
                 return Err(error);
             }
@@ -54,14 +55,15 @@ impl Conductor {
         Ok(conductor)
     }
 
-    /// The workers of one backend other than Redis.
-    fn start_workers(&mut self, client: Client, registry: &Arc<Registry>) -> Result<()> {
+    /// The workers of one backend other than Redis, which has this name.
+    fn start_workers(&mut self, name: &str, client: Client, registry: &Arc<Registry>) -> Result<()> {
         let Self { stop, paused, interrupted, counters, .. } = &*self;
         let heartbeat = Arc::new(Heartbeat::default());
         let workers: Vec<_> = (0..client.config.concurrency)
             .map(|id| {
                 Arc::new(Worker {
                     id,
+                    name: format!("worker {name}:{id}"),
                     client: client.clone(),
                     registry: registry.clone(),
                     stop: stop.clone(),
@@ -82,13 +84,18 @@ impl Conductor {
             // Without `prefetch`, no acknowledgement waits.
             .chain((client.config.prefetch > 1).then(|| {
                 let (workers, client, stop) = (workers.clone(), client.clone(), stop.clone());
-                std::thread::Builder::new()
-                    .name("solid-jobs-acks".into())
-                    .spawn(move || Worker::flush_late_acks(&workers, &client, &stop))
+                let name = format!("acknowledgements {name}");
+                std::thread::Builder::new().name("solid-jobs-acks".into()).spawn(move || {
+                    let work = || Worker::flush_late_acks(&workers, &client, &stop);
+                    keep(&client.config, &name, None, &stop, work, || None)
+                })
             }))
             .chain(std::iter::once({
                 let (client, stop, heartbeat) = (client.clone(), stop.clone(), heartbeat.clone());
-                std::thread::Builder::new().name("solid-jobs-heartbeat".into()).spawn(move || heartbeat.run(&client, &stop))
+                let name = format!("heartbeat {name}");
+                std::thread::Builder::new().name("solid-jobs-heartbeat".into()).spawn(move || {
+                    keep(&client.config, &name, None, &stop, || heartbeat.run(&client, &stop), || None)
+                })
             }))
             .collect::<std::io::Result<Vec<_>>>()?;
         self.handles.extend(handles);
@@ -140,7 +147,7 @@ impl Conductor {
     /// Jobs in Redis have no lease. One that returns an error after it was interrupted goes back to its channel, and this is
     /// no failure. One that does not end stays with this server until its process ends: another server then gives it back.
     pub fn stop(self) -> bool {
-        self.stop.store(true, Ordering::Release);
+        self.stop.set();
         if let Some(redis) = &self.redis {
             redis.ask_to_stop();
         }
@@ -170,12 +177,14 @@ impl Conductor {
     }
 }
 
-/// What runs the channels of a server: a client for each backend other than Redis, with its channels, and the name of the Redis
-/// with its own ones.
-type Parts = (Vec<Client>, Option<(String, Vec<Channel>)>);
+/// What runs the channels of a server: a client for each backend other than Redis, with its name and its channels, and the name
+/// of the Redis with its own ones.
+type Parts = (Vec<(String, Client)>, Option<(String, Vec<Channel>)>);
 
 fn parts(client: &Client) -> Result<Parts> {
-    let Some(routes) = &client.routes else { return Ok((vec![client.clone()], None)) };
+    let Some(routes) = &client.routes else {
+        return Ok((vec![(client.config.default_backend().into(), client.clone())], None));
+    };
     let mut groups: Vec<(&str, Vec<Channel>)> = Vec::new();
     for channel in &client.config.channels {
         let name = routes.name_for(&channel.name);
@@ -194,7 +203,7 @@ fn parts(client: &Client) -> Result<Parts> {
             let mut config = (*client.config).clone();
             config.channels = channels;
             let backend = routes.store(name)?.backend();
-            engines.push(Client { config: Arc::new(config), backend, routes: None });
+            engines.push((name.to_string(), Client { config: Arc::new(config), backend, routes: None }));
             continue;
         }
         match &mut redis {

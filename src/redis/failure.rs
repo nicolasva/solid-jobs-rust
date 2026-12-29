@@ -7,7 +7,7 @@ use crate::config::Level;
 use crate::envelope::{now_ms, Envelope};
 use crate::error::TaskError;
 use crate::executor::panic_message;
-use crate::failure::backoff;
+use crate::failure::{backoff, message_of};
 use crate::registry::Entry;
 use crate::task::RetryDecision;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -78,9 +78,4 @@ fn guarded<T>(shared: &Shared, record: &Record, name: &str, work: impl FnOnce() 
             shared.config.log(Level::Error, &message);
         })
         .ok()
-}
-
-/// It is stored in the job, and its text belongs to the application.
-pub(crate) fn message_of(error: &TaskError) -> String {
-    catch_unwind(AssertUnwindSafe(|| error.to_string())).unwrap_or_else(|_| "(its message cannot be read)".into())
 }

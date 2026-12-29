@@ -162,6 +162,85 @@ fn a_logger_that_fails_does_not_end_the_server() {
     assert_eq!(node_keys(&setup), [""; 0]);
 }
 
+/// What a part of the server says when it fails, once: its line in the log, and its event with the job in progress.
+fn assert_degraded(setup: &Setup, component: &str, worker: Option<usize>, job: Option<&str>, at: &str) {
+    let handled = job.map(|id| format!(" while it was handling job {id} (Counted)")).unwrap_or_default();
+    let line = format!("Error {component} has ended by itself{handled}, it starts again in 1 s: a defect at {at}");
+    assert_eq!(setup.lines(), [line]);
+    let [event] = &setup.events(Event::Degraded)[..] else { panic!("{:?}", setup.events(Event::Degraded)) };
+    assert_eq!((event.component.as_deref(), event.worker_id), (Some(component), worker));
+    assert_eq!(event.error_message, Some(format!("a defect at {at}")));
+    let about = job.map(|id| [id, "default", "Counted"]).unwrap_or_default();
+    assert_eq!([&event.job_id, &event.queue, &event.job_class], about);
+}
+
+fn start_server(setup: &Setup) -> Server {
+    let shared = shared(setup.config(), |shared| shared.beat_interval = Duration::from_millis(100));
+    let server = Server::start(Arc::into_inner(shared).unwrap()).unwrap();
+    server.begin();
+    server
+}
+
+fn stop_server(server: Server) {
+    server.ask_to_stop();
+    wait_for("the workers", || server.are_workers_done());
+    assert!(server.finish());
+}
+
+#[test]
+fn a_heartbeat_that_fails_starts_again() {
+    let setup = Setup::new();
+    let server = start_server(&setup);
+    let node = keyspace::node(&server.shared().identity);
+    server.shared().pool.fail_at("EXPIRE");
+    wait_for("the failure", || !setup.events(Event::Degraded).is_empty());
+    assert_degraded(&setup, "heartbeat", None, None, "EXPIRE");
+    call!(setup.redis, "DEL", &node);
+    wait_for("another beat", || setup.redis.exists(&node));
+    stop_server(server);
+    assert_eq!((setup.lines().len(), node_keys(&setup)), (1, vec![]));
+}
+
+#[test]
+fn a_scheduler_that_fails_starts_again() {
+    let (setup, key) = (Setup::new(), unique("planned"));
+    let server = start_server(&setup);
+    server.shared().pool.fail_at(keyspace::RETRIES);
+    wait_for("the failure", || !setup.events(Event::Degraded).is_empty());
+    assert_degraded(&setup, "scheduler", None, None, keyspace::RETRIES);
+    Counted::new(&key).enqueue_after(&setup.client(), Duration::from_millis(1)).unwrap();
+    wait_for("a planned job", || runs(&key) == 1);
+    stop_server(server);
+}
+
+#[test]
+fn a_worker_that_fails_starts_again_and_its_job_too() {
+    let (setup, key) = (Setup::new(), unique("retried"));
+    let server = start_server(&setup);
+    server.shared().pool.fail_at("ZADD");
+    let id = publish(&setup.client(), &key, What::FailOnce);
+    wait_for("the failure", || !setup.events(Event::Degraded).is_empty());
+    assert_degraded(&setup, "worker 0", Some(0), Some(&id), "ZADD");
+    assert!(server.running().is_empty(), "the job waits for its worker");
+    wait_for("its second run", || runs(&key) == 2);
+    wait_for("its end", || setup.claims().is_empty());
+    stop_server(server);
+}
+
+#[test]
+fn a_part_that_fails_during_the_stop_does_not_start_again() {
+    let setup = Setup::new();
+    let server = start_server(&setup);
+    server.ask_to_stop();
+    wait_for("the workers", || server.are_workers_done());
+    server.shared().pool.fail_at("SREM"); // the last request of the heartbeat
+    let begun = Instant::now();
+    assert!(server.finish());
+    assert!(begun.elapsed() < Duration::from_millis(900), "{:?}", begun.elapsed());
+    assert_eq!(setup.lines(), ["Error heartbeat has failed during the stop: a defect at SREM"]);
+    assert!(setup.events(Event::Degraded).is_empty());
+}
+
 #[test]
 fn the_oldest_discarded_jobs_make_room() {
     let setup = Setup::new();

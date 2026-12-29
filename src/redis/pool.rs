@@ -19,6 +19,8 @@ pub(crate) struct Pool {
     sidecar: Arc<Sidecar>,
     timeout: Duration,
     idle: Mutex<Idle>,
+    #[cfg(test)]
+    faults: Mutex<Vec<&'static str>>,
 }
 
 #[derive(Default)]
@@ -30,7 +32,13 @@ struct Idle {
 
 impl Pool {
     pub(crate) fn new(sidecar: Arc<Sidecar>) -> Self {
-        Self { sidecar, timeout: TIMEOUT, idle: Mutex::default() }
+        Self {
+            sidecar,
+            timeout: TIMEOUT,
+            idle: Mutex::default(),
+            #[cfg(test)]
+            faults: Mutex::default(),
+        }
     }
 
     fn idle(&self) -> MutexGuard<'_, Idle> {
@@ -52,6 +60,8 @@ impl Pool {
     }
 
     fn send(&self, line: String) -> Result<Reply> {
+        #[cfg(test)]
+        self.fail_now(&line);
         if line.len() > MAX_LINE_BYTES {
             let message = format!("the request is larger than {MAX_LINE_BYTES} bytes");
             return Err(Error::redis(RedisFailure::Command, message, false));
@@ -104,6 +114,22 @@ impl Pool {
     pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// The next request with this text panics, as a defect would.
+    #[cfg(test)]
+    pub(crate) fn fail_at(&self, text: &'static str) {
+        self.faults.lock().unwrap().push(text);
+    }
+
+    #[cfg(test)]
+    fn fail_now(&self, line: &str) {
+        let mut faults = self.faults.lock().unwrap();
+        let fault = faults.iter().position(|text| line.contains(text)).map(|index| faults.remove(index));
+        drop(faults);
+        if let Some(text) = fault {
+            panic!("a defect at {text}");
+        }
     }
 }
 

@@ -34,10 +34,13 @@ impl<'a> Executor<'a> {
 }
 
 pub(crate) fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
-    let text = panic
+    format!("task panicked: {}", panic_text(panic))
+}
+
+pub(crate) fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".into());
-    format!("task panicked: {text}")
+        .unwrap_or_else(|| "unknown panic".into())
 }

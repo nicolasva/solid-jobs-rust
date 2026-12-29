@@ -2,14 +2,16 @@
 //! correct call ends it.
 
 use super::claim::{Claims, Record};
-use super::failure::{judge, message_of, Verdict};
+use super::failure::{judge, Verdict};
 use super::keyspace;
 use super::server::Shared;
 use super::value::command;
 use crate::config::Level;
 use crate::error::{Error, Result, TaskError};
 use crate::executor::{panic_message, Executor};
+use crate::failure::message_of;
 use crate::instrumentation::Event;
+use crate::supervision::keep;
 use crate::task::Context;
 use crate::worker::error_class;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -24,13 +26,8 @@ pub(crate) fn run(shared: &Arc<Shared>, worker: usize) {
     if !shared.begin.wait_unless(&shared.stop) {
         return;
     }
-    while let Err(panic) = catch_unwind(AssertUnwindSafe(|| Engine::new(shared.clone(), worker).work())) {
-        let message = format!("worker {worker} failed, it starts again: {}", panic_message(panic));
-        shared.config.log(Level::Error, &message);
-        if shared.stop.wait(Duration::from_secs(1)) {
-            return;
-        }
-    }
+    let work = || Engine::new(shared.clone(), worker).work();
+    keep(&shared.config, &format!("worker {worker}"), Some(worker), &shared.stop, work, || shared.work_failed(worker));
 }
 
 struct Engine {

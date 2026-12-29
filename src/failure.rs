@@ -1,6 +1,8 @@
 use crate::envelope::{now_ms, Envelope};
+use crate::error::TaskError;
 use crate::task::RetryDecision;
 use crate::Config;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
 /// What to do with a failed claim.
@@ -15,7 +17,8 @@ pub enum Outcome {
 pub fn backoff(config: &Config, failure_count: u32) -> Duration {
     let exponent = failure_count.saturating_sub(1).min(62) as i32;
     let ceiling = (config.retry_base_delay * 2f64.powi(exponent)).min(config.retry_max_delay);
-    Duration::from_secs_f64(ceiling / 2.0 + fastrand::f64() * ceiling / 2.0)
+    let seconds = ceiling / 2.0 + fastrand::f64() * ceiling / 2.0;
+    Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX)
 }
 
 /// The failure count is the delivery attempt of the failed execution.
@@ -29,14 +32,20 @@ pub fn retry_allowed(envelope: &Envelope, attempt: u32) -> bool {
 pub fn decide(config: &Config, envelope: &Envelope, attempt: u32, decision: Option<RetryDecision>) -> Outcome {
     let giving_up = matches!(decision, Some(RetryDecision::Drop | RetryDecision::Archive));
     if retry_allowed(envelope, attempt) && !giving_up {
-        let delay = match decision {
-            Some(RetryDecision::Delay(seconds)) => Duration::from_secs_f64(seconds.max(0.0)),
-            _ => backoff(config, attempt),
+        let chosen = match decision {
+            Some(RetryDecision::Delay(seconds)) if seconds < 0.0 => Some(Duration::ZERO),
+            Some(RetryDecision::Delay(seconds)) => Duration::try_from_secs_f64(seconds).ok(), // not a number, or too long
+            _ => None,
         };
-        Outcome::Retry(delay)
+        Outcome::Retry(chosen.unwrap_or_else(|| backoff(config, attempt)))
     } else {
         Outcome::Dead { run_final_callback: decision != Some(RetryDecision::Drop) }
     }
+}
+
+/// The message of an error belongs to the application.
+pub(crate) fn message_of(error: &TaskError) -> String {
+    catch_unwind(AssertUnwindSafe(|| error.to_string())).unwrap_or_else(|_| "(its message cannot be read)".into())
 }
 
 #[cfg(test)]
@@ -72,6 +81,21 @@ mod tests {
         assert_eq!(decide(&config, &e, 1, Some(RetryDecision::Delay(7.0))), Outcome::Retry(Duration::from_secs(7)));
         assert_eq!(decide(&config, &e, 1, Some(RetryDecision::Drop)), Outcome::Dead { run_final_callback: false });
         assert_eq!(decide(&config, &e, 1, Some(RetryDecision::Archive)), Outcome::Dead { run_final_callback: true });
+    }
+
+    #[test]
+    fn a_delay_that_is_no_time_gives_way_to_the_backoff() {
+        let config = Config::default().retry_delays(10.0, 100.0);
+        let e = envelope(Some(5), None, now_ms());
+        let delay = |seconds| match decide(&config, &e, 1, Some(RetryDecision::Delay(seconds))) {
+            Outcome::Retry(delay) => delay.as_secs_f64(),
+            outcome => panic!("{outcome:?}"),
+        };
+        for seconds in [f64::NAN, f64::INFINITY, 1e300] {
+            assert!((5.0..=10.0).contains(&delay(seconds)), "{seconds}: {}", delay(seconds));
+        }
+        assert_eq!([-1.0, f64::NEG_INFINITY, 0.0, 1e18].map(delay), [0.0, 0.0, 0.0, 1e18]);
+        assert_eq!(backoff(&config.retry_delays(f64::INFINITY, f64::INFINITY), 1), Duration::MAX);
     }
 
     #[test]

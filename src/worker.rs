@@ -1,12 +1,15 @@
 use crate::backend::Claim;
 use crate::client::Client;
 use crate::error::{Error, TaskError};
-use crate::executor::Executor;
-use crate::failure::{decide, Outcome};
+use crate::executor::{panic_message, Executor};
+use crate::failure::{decide, message_of, Outcome};
 use crate::instrumentation::{emit, Event, Notification};
+use crate::redis::Signal;
 use crate::registry::Registry;
+use crate::supervision::keep;
 use crate::task::Context;
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +36,8 @@ struct Reserve {
     buffered: VecDeque<Arc<Claim>>,
     /// Job running on each worker (indexed by worker id).
     running: Vec<Option<Arc<Claim>>>,
-    refilling: bool,
+    /// The worker that is refilling it.
+    refilling: Option<usize>,
     /// The last refill found nothing: no early top-up until the reserve has run dry.
     dry: bool,
 }
@@ -55,18 +59,18 @@ impl Heartbeat {
             r.running.resize(worker + 1, None);
         }
         r.running[worker] = None;
-        if r.buffered.len() <= low && !r.refilling && !r.dry && !r.buffered.is_empty() {
-            r.refilling = true;
+        if r.buffered.len() <= low && r.refilling.is_none() && !r.dry && !r.buffered.is_empty() {
+            r.refilling = Some(worker);
             return Take::Refill;
         }
         if let Some(claim) = r.buffered.pop_front() {
             r.running[worker] = Some(claim.clone());
             return Take::Job(claim);
         }
-        if r.refilling {
+        if r.refilling.is_some() {
             Take::Wait
         } else {
-            r.refilling = true;
+            r.refilling = Some(worker);
             Take::Refill
         }
     }
@@ -76,7 +80,7 @@ impl Heartbeat {
         let mut r = self.reserve.lock().unwrap();
         r.dry = claims.is_empty();
         r.buffered.extend(claims.into_iter().map(Arc::new));
-        r.refilling = false;
+        r.refilling = None;
         drop(r);
         self.filled.notify_all();
     }
@@ -87,7 +91,7 @@ impl Heartbeat {
 
     fn wait_for_fill(&self, timeout: Duration) {
         let r = self.reserve.lock().unwrap();
-        if r.buffered.is_empty() && r.refilling {
+        if r.buffered.is_empty() && r.refilling.is_some() {
             let _ = self.filled.wait_timeout(r, timeout).unwrap();
         }
     }
@@ -98,20 +102,29 @@ impl Heartbeat {
         }
     }
 
+    /// After a failure of `worker`: the others do not wait for its refill, and its job comes back at the end of the lease.
+    fn abandon(&self, worker: usize) -> Option<Arc<Claim>> {
+        let mut r = self.reserve.lock().unwrap();
+        if r.refilling == Some(worker) {
+            r.refilling = None;
+        }
+        r.running.get_mut(worker)?.take()
+    }
+
     fn drain(&self) -> Vec<Arc<Claim>> {
         self.reserve.lock().unwrap().buffered.drain(..).collect()
     }
 
-    pub(crate) fn run(&self, client: &Client, stop: &AtomicBool) {
+    pub(crate) fn run(&self, client: &Client, stop: &Signal) {
         let interval = Duration::from_millis((client.backend.lease_ms() / 3).max(50) as u64);
         let tick = (interval / 4).clamp(Duration::from_millis(5), Duration::from_millis(100));
-        let mut last = Instant::now();
-        while !stop.load(Ordering::Acquire) {
+        let mut next = Instant::now(); // soon: after a failure, the leases have waited long enough
+        while !stop.is_set() {
             std::thread::sleep(tick);
-            if last.elapsed() < interval {
+            if Instant::now() < next {
                 continue;
             }
-            last = Instant::now();
+            next = Instant::now() + interval;
             let claims: Vec<Arc<Claim>> = {
                 let r = self.reserve.lock().unwrap();
                 r.running.iter().flatten().chain(r.buffered.iter()).cloned().collect()
@@ -138,9 +151,10 @@ pub(crate) struct Done {
 
 pub(crate) struct Worker {
     pub id: usize,
+    pub name: String,
     pub client: Client,
     pub registry: Arc<Registry>,
-    pub stop: Arc<AtomicBool>,
+    pub stop: Arc<Signal>,
     pub paused: Arc<AtomicBool>,
     pub interrupted: Arc<AtomicBool>,
     pub counters: Arc<Counters>,
@@ -150,6 +164,11 @@ pub(crate) struct Worker {
 
 impl Worker {
     pub(crate) fn run(&self) {
+        let abandon = || Some(self.notification(Event::Degraded, &*self.heartbeat.abandon(self.id)?));
+        keep(&self.client.config, &self.name, Some(self.id), &self.stop, || self.work(), abandon);
+    }
+
+    fn work(&self) {
         let config = self.client.config.clone();
         let weighted = config.weighted_channels();
         let mut cursor = self.id % weighted.len().max(1);
@@ -158,7 +177,7 @@ impl Worker {
         // `prefetch` is per worker: the shared reserve holds one batch for each of them.
         let reserve_size = (config.prefetch * config.concurrency).min(1000);
         let low = if reserve_size >= 8 { reserve_size / 4 } else { 0 };
-        while !self.stop.load(Ordering::Acquire) {
+        while !self.stop.is_set() {
             if self.paused.load(Ordering::Acquire) {
                 self.heartbeat.clear(self.id);
                 self.flush_acks(1, max_ack_delay);
@@ -228,11 +247,11 @@ impl Worker {
 
     /// Acknowledges in time what the workers have done while they run their next job, which can last for hours. After a
     /// stop, all of it: each worker then only has its last job to acknowledge.
-    pub(crate) fn flush_late_acks(workers: &[Arc<Worker>], client: &Client, stop: &AtomicBool) {
+    pub(crate) fn flush_late_acks(workers: &[Arc<Worker>], client: &Client, stop: &Signal) {
         let half = max_ack_delay(client) / 2; // what is too young for one turn waits for the next one
         loop {
             std::thread::sleep(half);
-            let last = stop.load(Ordering::Acquire);
+            let last = stop.is_set();
             for worker in workers {
                 worker.flush_acks(if last { 1 } else { usize::MAX }, half);
             }
@@ -276,10 +295,15 @@ impl Worker {
         Ok(Vec::new())
     }
 
-    fn notify(&self, event: Event, claim: &Claim, f: impl FnOnce(&mut Notification)) {
+    fn notification(&self, event: Event, claim: &Claim) -> Notification {
         let mut n = Notification::new(event, &claim.envelope);
         n.attempt = Some(claim.attempt);
         n.worker_id = Some(self.id);
+        n
+    }
+
+    fn notify(&self, event: Event, claim: &Claim, f: impl FnOnce(&mut Notification)) {
+        let mut n = self.notification(event, claim);
         f(&mut n);
         emit(&self.client.config.subscribers, n);
     }
@@ -292,11 +316,13 @@ impl Worker {
         let ctx = Context::with_flag(claim.envelope.clone(), self.interrupted.clone());
         let executor = Executor::new(&self.client.config, &self.registry);
 
-        let result = executor.execute(&claim.envelope, &ctx);
+        // The interceptors can panic too.
+        let result = catch_unwind(AssertUnwindSafe(|| executor.execute(&claim.envelope, &ctx)))
+            .unwrap_or_else(|panic| Err(panic_message(panic).into()));
         let duration = started.elapsed().as_secs_f64();
         self.counters.processed.fetch_add(1, Ordering::Relaxed);
 
-        match result {
+        let succeeded = match &result {
             Ok(()) => {
                 self.notify(Event::Completed, claim, |n| n.duration = Some(duration));
                 true
@@ -305,19 +331,24 @@ impl Worker {
                 self.counters.failed.fetch_add(1, Ordering::Relaxed);
                 self.notify(Event::Failed, claim, |n| {
                     n.duration = Some(duration);
-                    n.error_class = Some(error_class(&error));
-                    n.error_message = Some(error.to_string());
+                    n.error_class = Some(error_class(error));
+                    n.error_message = Some(message_of(error));
                 });
-                self.fail(claim, &error);
+                self.fail(claim, error);
                 false
             }
-        }
+        };
+        // The end of the error belongs to the application too.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(result)));
+        succeeded
     }
 
     fn fail(&self, claim: &Claim, error: &TaskError) {
         let config = &self.client.config;
         let entry = self.registry.get(&claim.envelope.task);
-        let decision = entry.and_then(|e| (e.retry_delay)(claim.attempt, error, &claim.envelope));
+        let decision = entry.and_then(|entry| {
+            self.guarded(claim, "retry_delay", || (entry.retry_delay)(claim.attempt, error, &claim.envelope)).flatten()
+        });
         // An unknown or invalid task can never succeed: do not burn retries on it.
         let permanent = entry.is_none() || matches!(error.downcast_ref::<Error>(), Some(Error::InvalidJob(_)));
         let outcome = if permanent {
@@ -335,23 +366,27 @@ impl Worker {
             Outcome::Dead { run_final_callback } => {
                 if run_final_callback {
                     if let Some(entry) = entry {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            (entry.after_final_failure)(&claim.envelope, error)
-                        }));
-                        if result.is_err() {
-                            eprintln!("solid-jobs worker {}: after_final_failure panicked for {}", self.id, claim.id);
-                        }
+                        self.guarded(claim, "after_final_failure", || (entry.after_final_failure)(&claim.envelope, error));
                     }
                 }
                 let settled = self.client.backend.fail(claim);
                 if self.settled(claim, settled) {
                     self.notify(Event::Dead, claim, |n| {
                         n.error_class = Some(error_class(error));
-                        n.error_message = Some(error.to_string());
+                        n.error_message = Some(message_of(error));
                     });
                 }
             }
         }
+    }
+
+    /// The code of the application cannot end the decision: the job would run again.
+    fn guarded<T>(&self, claim: &Claim, name: &str, work: impl FnOnce() -> T) -> Option<T> {
+        let result = catch_unwind(AssertUnwindSafe(work));
+        if result.is_err() {
+            eprintln!("solid-jobs worker {}: {name} panicked for {}", self.id, claim.id);
+        }
+        result.ok()
     }
 
     /// Stale reservations mean another worker owns the job; connection errors leave

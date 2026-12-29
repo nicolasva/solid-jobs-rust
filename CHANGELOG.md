@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0
+
+### Changed
+
+- **Every part of a server starts again after a failure.** Until now, only the workers and the scheduler for Redis did. A worker for
+  SolidEngine, a heartbeat, or the thread that acknowledges with `prefetch`, ended for good, and the server went on without it.
+  Without a worker, fewer jobs ran, or none. Without a heartbeat, jobs that were still running ran a second time.
+- The log then says `has ended by itself`, with the name of this part, the reason and the job in progress. See "When a part of the
+  server fails" in the README.
+- A program that lists all variants of `Event`, or that builds a `Notification` itself, has to add the new ones: `Event::Degraded`
+  and `component`.
+
+### Added
+
+- The event `worker.degraded`, when a part of the server has failed.
+
+### Fixed
+
+With SolidEngine, each of these ended a worker for good. Now only the job fails:
+
+- **A panic in `retry_delay`** or in an execute interceptor.
+- An error whose message panics, or its `Drop`.
+- A `retry_delay` that is infinite, or too long for a `Duration`. The default delay takes its place, also for one that is not a number.
+
+And:
+
+- A worker that failed while it claimed jobs from SolidEngine blocked all the others.
+
+### Known limit
+
+- With Redis, a task that ends its process each time, for instance with `std::process::exit`, ends each server that takes its job.
+
 ## 0.2.1
 
 0.2.0 has no crate: its checks found the defect below, which 0.1.0 has too.

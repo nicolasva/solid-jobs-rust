@@ -33,7 +33,7 @@ through the gem [`solid-redis`](https://rubygems.org/gems/solid-redis). SolidEng
 
 ```toml
 [dependencies]
-solid-jobs = "0.2"
+solid-jobs = "0.3"
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -167,11 +167,12 @@ for job in client.catalog()?.held()? {
 
 `Config::new(url)`: `concurrency` (5), `shutdown_timeout` (25 s), `channels`, `channel_order`, `retry_delays(base, max)`
 (15 s / 3600 s), `backend(name, address)`, `channel_backend(channel, name)`, `use_publish_interceptor`,
-`use_execute_interceptor`, `subscribe`.
+`use_execute_interceptor`, `subscribe`, `logger` (receives the messages about Redis and about a part of the server that has failed,
+instead of the error output).
 
 Only for Redis: `ruby_command` (the Ruby that has the gem, for instance `["bundle", "exec", "ruby"]`; by default the environment
 variable `SOLID_JOBS_RUBY`, or `ruby`), `poll_interval` (5 s: how often a server looks for due jobs), `reliable_fetch` (true),
-`discarded(limit, retention)` (10,000 jobs, 180 days), `logger` (instead of the error output).
+`discarded(limit, retention)` (10,000 jobs, 180 days).
 
 Only for SolidEngine: `auth_token`, `lease_ms` (30,000), `request_timeout`, `idle_sleep`, `channel_id(name, id)`,
 `prefetch(n)` (1 by default: one job per round trip, strict channel order; 100 recommended for throughput).
@@ -188,7 +189,8 @@ falls back to one job per request.
 - **At least once**, never exactly once. Tasks must be idempotent.
 - Failures: at most `max_failures` retries (or a `retry_within` window in seconds), capped exponential backoff
   with jitter.
-- A panic in a task is an ordinary failure; the worker keeps going.
+- A panic in a task, or in an interceptor around it, is an ordinary failure; the worker keeps going. After one in `retry_delay`,
+  the job gets the default delay. This needs `panic = "unwind"`, the default: with `panic = "abort"`, any panic ends the process.
 
 With SolidEngine:
 
@@ -248,6 +250,20 @@ if a job goes on, `stop()` returns false, and another server gives the job back 
 The sidecar ignores the signals and ends with its program: systemd, Heroku and Ctrl-C send them to all processes at once, and the
 last jobs could not be acknowledged otherwise.
 
+### When a part of the server fails
+
+A server has workers, a heartbeat for each backend, a scheduler for Redis, and with `prefetch` a thread that acknowledges. Each one
+works until the stop. If one ends before, it has met a defect. It starts again after a second, and the others go on meanwhile:
+
+- An error `has ended by itself` in the log names this part, the reason and the job in progress. It goes to `Config::logger`, or to
+  the error output.
+- The event `worker.degraded` says the same: `component` (for instance `worker 0`, `worker solid_engine:0` or `scheduler`),
+  `error_message` and the job.
+- The job in progress runs again: with Redis as soon as its worker is back, with SolidEngine at the end of its lease.
+
+A task that ends the whole process, for instance with `std::process::exit` or because it takes all the memory, ends its server too.
+Its job comes back, and may end the next server. With SolidEngine this stops after `max_failures`; with Redis, nothing limits it.
+
 ## Catalog
 
 `client.catalog()` shows the jobs in Redis, whichever language has published them:
@@ -273,6 +289,7 @@ for node in catalog.nodes()? {
 `job.enqueued`, `job.reserved`, `job.started`, `job.completed`, `job.failed`, `job.retry_scheduled`,
 `job.acknowledged`, `job.dead` via `Config::subscribe`. Task arguments never appear in them.
 With Redis also `job.journaled`, `job.recovered`, `job.quarantined` and `job.promotion_blocked`.
+`worker.degraded`: see [When a part of the server fails](#when-a-part-of-the-server-fails).
 
 ## Tests
 

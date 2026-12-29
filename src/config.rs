@@ -247,7 +247,7 @@ impl Config {
         self
     }
 
-    /// Receives the messages about Redis, instead of the error output.
+    /// Receives the messages about Redis and about a part of the server that has failed, instead of the error output.
     pub fn logger(mut self, logger: impl Fn(Level, &str) + Send + Sync + 'static) -> Self {
         self.logger = Some(Arc::new(logger));
         self

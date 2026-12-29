@@ -163,7 +163,7 @@ impl Backend for MemoryBackend {
                 true
             } else {
                 j.state = JobState::Scheduled;
-                j.deadline_ms = now_ms() + delay.as_millis() as u64;
+                j.deadline_ms = now_ms().saturating_add(delay.as_millis().try_into().unwrap_or(u64::MAX));
                 false
             }
         })?;

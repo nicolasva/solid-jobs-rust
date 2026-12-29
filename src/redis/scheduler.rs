@@ -81,6 +81,7 @@ impl Scheduler {
             // Not the same interval for all the servers, which would come back together.
             self.shared.stop.wait(self.shared.config.poll_interval.mul_f64(0.5 + fastrand::f64()));
         }
+        self.shared.announce_stop();
     }
 
     /// Moves the jobs that are due at this time, and returns their number.

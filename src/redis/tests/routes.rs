@@ -9,7 +9,7 @@ use solid_engine_server::Server as Engine;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn engine() -> (Engine, String) {
+pub(super) fn engine() -> (Engine, String) {
     let mut config = solid_engine_core::config::Config::default();
     config.server.tcp_addr = Some("127.0.0.1:0".into());
     let engine = Engine::start(config).unwrap();

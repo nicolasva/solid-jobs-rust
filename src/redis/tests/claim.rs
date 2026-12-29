@@ -196,8 +196,8 @@ fn a_job_without_a_claim_gets_one() {
 /// The call of a worker that Redis has received long after it was sent.
 fn late_reservation(setup: &Setup) -> Reply {
     let keys = [DEFAULT, &claimed(), &keyspace::claims(WORKER), keyspace::ATTEMPTS];
-    let arguments =
-        vec!["late-token".into(), WORKER.into(), "0".into(), 1.0.into(), keyspace::PUBLICATION_PREFIX.into()];
+    let prefix = keyspace::PUBLICATION_PREFIX.into();
+    let arguments = vec!["late-token".into(), WORKER.into(), "0".into(), 1.0.into(), prefix, "3".into()];
     RESERVE.run(backend(&setup.config()).pool(), &keys, arguments).unwrap()
 }
 

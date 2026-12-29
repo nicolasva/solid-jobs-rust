@@ -4,9 +4,10 @@ use super::support::*;
 use crate::redis::keyspace;
 use crate::{cli, Client, Config, Context, Registry, Task, TaskError};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,9 @@ struct Marked {
     file: PathBuf,
     line: String,
     what: What,
+    /// It ends its process, after another job has started there. That one has a second to do it.
+    #[serde(default)]
+    deadly: bool,
 }
 
 impl Task for Marked {
@@ -27,8 +31,21 @@ impl Task for Marked {
 
     fn execute_task(self, context: &Context) -> Result<(), TaskError> {
         std::fs::OpenOptions::new().append(true).open(&self.file)?.write_all(format!("{}\n", self.line).as_bytes())?;
+        if self.deadly {
+            let begun = Instant::now();
+            let ours = || lines_of(&self.file).iter().filter(|line| **line == self.line).count();
+            while lines_of(&self.file).len() < 2 * ours() && begun.elapsed() < Duration::from_secs(1) {
+                sleep(0.01);
+            }
+            // SAFETY: no pointer is involved.
+            unsafe { libc::raise(libc::SIGKILL) };
+        }
         self.what.act(&self.line, 1, context)
     }
+}
+
+fn lines_of(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file).unwrap().lines().map(str::to_string).collect()
 }
 
 /// Not a test: what [`Program::start`] runs, in a process of its own.
@@ -136,11 +153,11 @@ impl Marks {
     }
 
     fn publish(&self, line: &str, what: What) -> String {
-        Marked { file: self.file.clone(), line: line.into(), what }.enqueue(&self.setup.client()).unwrap().id
+        Marked { file: self.file.clone(), line: line.into(), what, deadly: false }.enqueue(&self.setup.client()).unwrap().id
     }
 
     fn lines(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.file).unwrap().lines().map(str::to_string).collect()
+        lines_of(&self.file)
     }
 
     fn server(&self, options: &[&str]) -> Program {
@@ -249,6 +266,39 @@ fn a_killed_server_leaves_no_process_behind_and_its_job_runs_elsewhere() {
     other.send(libc::SIGTERM);
     assert_eq!(other.end().code(), Some(0), "{}", other.output());
     assert_eq!((marks.lines(), marks.processed()), (vec!["cut".to_string(), "cut".into()], 1));
+}
+
+#[test]
+fn a_job_that_kills_its_server_is_abandoned_and_the_others_end() {
+    let marks = Marks::new();
+    let long = marks.publish("long", What::Wait(3_000));
+    let deadly = Marked { file: marks.file.clone(), line: "deadly".into(), what: What::Nothing, deadly: true };
+    let deadly = deadly.enqueue(&marks.setup.client()).unwrap().id;
+    let redis = &marks.setup.redis;
+    let is_empty = || redis.count("LLEN", DEFAULT) == 0 && marks.setup.claims().is_empty();
+    let is_done = || redis.count("ZCARD", keyspace::DISCARDED) == 1 && is_empty();
+    let mut deaths = 0;
+    loop {
+        let mut program = marks.server(&["--concurrency", "2"]);
+        wait_for("its end", || is_done() || program.process.try_wait().unwrap().is_some());
+        if program.process.try_wait().unwrap().is_none() {
+            program.send(libc::SIGTERM);
+            assert_eq!(program.end().code(), Some(0), "{}", program.output());
+            break;
+        }
+        assert_eq!(program.end().signal(), Some(libc::SIGKILL), "{}", program.output());
+        deaths += 1;
+        assert!(deaths < 6, "{:?}", marks.lines());
+        for node in marks.setup.client().catalog().unwrap().nodes().unwrap() {
+            write_beat(redis, &node.identity, 16.0, 0.0);
+        }
+    }
+    let abandoned = &redis.members(keyspace::DISCARDED)[0];
+    assert_eq!((deaths, &abandoned["id"], &abandoned["crash_count"]), (4, &json!(deadly), &json!(4)));
+    let runs = |name: &str| marks.lines().iter().filter(|line| *line == name).count();
+    assert_eq!((runs("deadly"), runs("long")), (4, 4));
+    assert_eq!(redis.keys("solid_jobs:node:*:*:*:*"), [""; 0], "only the last beats are there");
+    assert_eq!(call!(redis, "HVALS", keyspace::crashes(&long)).texts().unwrap(), ["2", "2", "2"], "they ran together three times");
 }
 
 #[test]

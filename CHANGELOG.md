@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0
+
+Before you upgrade, if the Redis user of your servers is restricted: allow it the new keys `solid_jobs:crashes:*`. If its commands are
+allowed one by one, it also needs `HGETALL`, `HLEN`, `HVALS`, `HEXISTS` and `PEXPIRE`: without them, the jobs of crashed servers do not
+come back.
+
+### Added
+
+- **A task that ends its server each time no longer comes back for ever.** In Redis, its job now comes back `max_crashes` times, 3 by
+  default, then goes to the discarded jobs, with the reason and the number of its crashes. `Config::max_crashes(None)` keeps the former
+  behavior.
+  - The crashes are counted in Redis, once each, in the script that gives the job back. A restart of all the servers does not reset them.
+  - The other jobs do not pay for it. A job is only discarded if it was running alone at its last crash: from its third one on, if others
+    were running too, the server runs it alone.
+  - A stop is no crash, even if the process is killed before its jobs have ended. A server that was only cut off from Redis withdraws
+    the crash.
+  - See "When a task ends its server each time" in the README, also for what cannot be told from a crash, and for SolidEngine, which
+    counts by itself.
+- The event `job.crashed`, for each crash of a job in Redis. `job.dead` also comes for a job that is discarded because of them.
+  `after_final_failure` is not called in this case.
+
+### Changed
+
+- The next job of a server can wait: while a job that may have ended several servers has to run alone, for 60 seconds or, after more
+  crashes, longer. A warning in the log names it.
+- A program that lists all variants of `Event`, or that builds a `Notification` itself, has to add the new ones: `Event::Crashed`,
+  `reservation_id`, `node_id`, `crashes`, `max_crashes`, `jobs_in_progress` and `abandoned`.
+
 ## 0.3.0
 
 ### Changed

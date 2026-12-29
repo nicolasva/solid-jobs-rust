@@ -1,9 +1,10 @@
 //! One worker of the channels in Redis: it takes a job, runs it, and tells Redis. Nothing that Redis or the network answers to a
 //! correct call ends it.
 
-use super::claim::{Claims, Record};
+use super::claim::{withdraw_crash, Claims, Record};
 use super::failure::{judge, Verdict};
 use super::keyspace;
+use super::recovery::Recovery;
 use super::server::Shared;
 use super::value::command;
 use crate::config::Level;
@@ -26,8 +27,31 @@ pub(crate) fn run(shared: &Arc<Shared>, worker: usize) {
     if !shared.begin.wait_unless(&shared.stop) {
         return;
     }
-    let work = || Engine::new(shared.clone(), worker).work();
+    let work = || {
+        if give_back_the_rest(shared, worker) {
+            Engine::new(shared.clone(), worker).work();
+        }
+    };
     keep(&shared.config, &format!("worker {worker}"), Some(worker), &shared.stop, work, || shared.work_failed(worker));
+}
+
+/// What this worker has left when it failed goes back to its channel, and the crash of its job counts. An outage of Redis delays
+/// it: without Redis, the worker would have nothing to do. Returns false if the stop comes first.
+fn give_back_the_rest(shared: &Shared, worker: usize) -> bool {
+    let Some(job) = shared.left_by(worker) else { return true };
+    for failures in 0.. {
+        let mut recovery = Recovery { shared, host_only: true, memory: None };
+        let Err(error) = recovery.give_back(worker, job.as_deref()) else { break };
+        if failures == 0 {
+            let message = format!("worker {worker}: could not give back the job that it had, trying again: {error}");
+            shared.config.log(Level::Warning, &message);
+        }
+        if shared.stop.wait(Duration::from_secs(1)) {
+            return false;
+        }
+    }
+    shared.forget_left_by(worker);
+    true
 }
 
 struct Engine {
@@ -138,11 +162,10 @@ impl Engine {
             }
             Verdict::Discard { member, at } => {
                 let oldest = at - config.discarded_retention.as_secs_f64();
-                let last = -(config.discarded_limit.min(i64::MAX as usize - 1) as i64 + 1);
                 let commands = [
                     command!("ZADD", keyspace::DISCARDED, *at, member).idempotent(),
                     command!("ZREMRANGEBYSCORE", keyspace::DISCARDED, "-inf", oldest).idempotent(),
-                    command!("ZREMRANGEBYRANK", keyspace::DISCARDED, 0i64, last).idempotent(),
+                    command!("ZREMRANGEBYRANK", keyspace::DISCARDED, 0i64, config.last_discarded_rank()).idempotent(),
                 ];
                 if !self.settle(record, || pool.pipeline(&commands).map(drop)) {
                     return false;
@@ -183,6 +206,7 @@ impl Engine {
             });
             if settled && !given {
                 self.log(Level::Warning, format!("the claim of job {} had already ended, it is not given back", record.job.id()));
+                withdraw_crash(&self.shared, record);
             }
         } else if let Err(error) = self.claims.requeue(record) {
             let message = format!(
@@ -239,6 +263,7 @@ fn settled(shared: &Shared, worker: usize, record: &Record, acknowledged: bool) 
     } else {
         let message = format!("worker {worker}: the claim of job {} had already ended: it may run twice", record.job.id());
         shared.config.log(Level::Warning, &message);
+        withdraw_crash(shared, record);
     }
 }
 

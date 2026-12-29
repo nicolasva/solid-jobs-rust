@@ -5,7 +5,8 @@ use super::job::Job;
 use super::pool::Pool;
 use super::recovery::Recovery;
 use super::scheduler::Scheduler;
-use super::value::command;
+use super::scripts::STOPPING;
+use super::value::{command, Arg};
 use super::{engine, heartbeat, keyspace};
 use crate::config::{Channel, Config, Level};
 use crate::error::Result;
@@ -17,7 +18,7 @@ use crate::worker::Counters;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -103,6 +104,8 @@ pub(crate) struct Shared {
     pub counters: Arc<Counters>,
     pub beat_interval: Duration,
     pub beat_ttl: Duration,
+    /// Whether this process also works for another backend.
+    pub mixed: bool,
     routes: Arc<Routes>,
     /// The name of this Redis among the backends.
     backend: String,
@@ -111,6 +114,8 @@ pub(crate) struct Shared {
     counts: Mutex<(u64, u64)>,
     /// The job of each worker, for the consoles.
     running: Mutex<BTreeMap<usize, String>>,
+    /// The workers that have failed, until Redis knows it, with the claim of the job that they had in progress.
+    left: Mutex<BTreeMap<usize, Option<String>>>,
 }
 
 impl Shared {
@@ -135,11 +140,13 @@ impl Shared {
             counters: Arc::default(),
             beat_interval: BEAT_INTERVAL,
             beat_ttl: BEAT_TTL,
+            mixed: false,
             backend: backend.to_string(),
             routes,
             working: AtomicUsize::new(0),
             counts: Mutex::default(),
             running: Mutex::default(),
+            left: Mutex::default(),
             config,
         })
     }
@@ -173,6 +180,7 @@ impl Shared {
         self.emit(event, |event| {
             let mut notification = notification(event, &record.job, &record.channel);
             notification.attempt = record.attempt;
+            notification.reservation_id = record.token.clone();
             notification.worker_id = Some(worker);
             details(&mut notification);
             notification
@@ -215,11 +223,35 @@ impl Shared {
         self.running.lock().unwrap_or_else(PoisonError::into_inner).remove(&worker)
     }
 
-    /// After a failure of `worker`: the job that it had in progress. Its claim is still there, and it takes it again.
+    /// After a failure of `worker`: the job that it had in progress. Its claim is still there.
     pub(crate) fn work_failed(&self, worker: usize) -> Option<Notification> {
-        let details = Job::object(self.work_ends(worker)?.as_bytes()).ok()?;
+        let details = self.work_ends(worker).and_then(|details| Job::object(details.as_bytes()).ok());
+        let claim = details.as_ref().and_then(|details| details.text("claim_token"));
+        self.left().entry(worker).or_insert(claim); // it can fail again before Redis knows it
+        let details = details?;
         let job = Job::object(details.raw("envelope")?.as_bytes()).ok()?;
         Some(notification(Event::Degraded, &job, &details.text("channel")?))
+    }
+
+    /// None if this worker has not failed, see [`Self::work_failed`].
+    pub(crate) fn left_by(&self, worker: usize) -> Option<Option<String>> {
+        self.left().get(&worker).cloned()
+    }
+
+    pub(crate) fn forget_left_by(&self, worker: usize) {
+        self.left().remove(&worker);
+    }
+
+    fn left(&self) -> MutexGuard<'_, BTreeMap<usize, Option<String>>> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// If this process is killed before its jobs have ended, they are not the cause. The job of a worker that has failed is.
+    pub(crate) fn announce_stop(&self) {
+        let failed: Vec<Arg> = self.left().keys().map(|worker| worker.to_string().into()).collect();
+        if let Err(error) = STOPPING.run_safely(&self.pool, &[&keyspace::claims(&self.identity)], failed) {
+            self.config.log(Level::Warning, &format!("could not tell Redis that this server stops: {error}"));
+        }
     }
 
     pub(crate) fn running(&self) -> BTreeMap<usize, String> {

@@ -12,6 +12,9 @@ pub enum Event {
     Dead,
     /// Stored in Redis. It comes with `Enqueued`, before a worker can take the job.
     Journaled,
+    /// Its server has ended while it was running, and it may be the cause (Redis): see `crashes`, `max_crashes`,
+    /// `jobs_in_progress` and `abandoned`. `Recovered` or `Dead` follows.
+    Crashed,
     /// Given back to its channel: its server is gone (Redis).
     Recovered,
     /// Not readable as a job, and moved out of the way (Redis): see `quarantine_id`, `reason` and `source`.
@@ -36,6 +39,7 @@ impl Event {
             Event::Acknowledged => "job.acknowledged",
             Event::Dead => "job.dead",
             Event::Journaled => "job.journaled",
+            Event::Crashed => "job.crashed",
             Event::Recovered => "job.recovered",
             Event::Quarantined => "job.quarantined",
             Event::PromotionBlocked => "job.promotion_blocked",
@@ -52,7 +56,11 @@ pub struct Notification {
     pub queue: String,
     pub job_class: String,
     pub attempt: Option<u32>,
+    /// What names this attempt (Redis).
+    pub reservation_id: Option<String>,
     pub worker_id: Option<usize>,
+    /// The server that has ended, for `Crashed` and for the job that is abandoned then.
+    pub node_id: Option<String>,
     pub duration: Option<f64>,
     pub error_class: Option<String>,
     pub error_message: Option<String>,
@@ -67,6 +75,14 @@ pub struct Notification {
     pub due_at: Option<f64>,
     /// The part of the server that has failed, for instance `worker 0` or `scheduler`.
     pub component: Option<String>,
+    /// How many servers have ended while this job was running.
+    pub crashes: Option<u32>,
+    /// The limit of the server that has ended.
+    pub max_crashes: Option<u32>,
+    /// How many jobs may have ended it, this one included.
+    pub jobs_in_progress: Option<u32>,
+    /// Whether this was one crash too many.
+    pub abandoned: Option<bool>,
 }
 
 impl Notification {
@@ -81,7 +97,9 @@ impl Notification {
             queue,
             job_class,
             attempt: None,
+            reservation_id: None,
             worker_id: None,
+            node_id: None,
             duration: None,
             error_class: None,
             error_message: None,
@@ -91,6 +109,10 @@ impl Notification {
             backend: None,
             due_at: None,
             component: None,
+            crashes: None,
+            max_crashes: None,
+            jobs_in_progress: None,
+            abandoned: None,
         }
     }
 }

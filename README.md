@@ -33,7 +33,7 @@ through the gem [`solid-redis`](https://rubygems.org/gems/solid-redis). SolidEng
 
 ```toml
 [dependencies]
-solid-jobs = "0.3"
+solid-jobs = "0.4"
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -147,6 +147,7 @@ in two of them, it does not start, and says why, instead of letting the jobs of 
 |---|---|---|
 | At least once, retries, planned jobs | yes | yes |
 | Recovery after a crash | 10 to 25 s on the same host, about a minute otherwise | at the end of the lease, 30 s by default |
+| Limit of the crashes | `max_crashes`, only for the job that ends its server | `max_failures + 1` attempts, crashes and failures together |
 | A job id that exists already is not queued again | no | yes |
 | `get_job`, `cancel`, `stats` | no, see `Catalog` | yes |
 | `Catalog`: discarded jobs, counters, servers | yes | no: the engine keeps its dead jobs itself |
@@ -172,6 +173,7 @@ instead of the error output).
 
 Only for Redis: `ruby_command` (the Ruby that has the gem, for instance `["bundle", "exec", "ruby"]`; by default the environment
 variable `SOLID_JOBS_RUBY`, or `ruby`), `poll_interval` (5 s: how often a server looks for due jobs), `reliable_fetch` (true),
+`max_crashes` (3, or `None`: see [When a task ends its server each time](#when-a-task-ends-its-server-each-time)),
 `discarded(limit, retention)` (10,000 jobs, 180 days).
 
 Only for SolidEngine: `auth_token`, `lease_ms` (30,000), `request_timeout`, `idle_sleep`, `channel_id(name, id)`,
@@ -259,10 +261,89 @@ works until the stop. If one ends before, it has met a defect. It starts again a
   the error output.
 - The event `worker.degraded` says the same: `component` (for instance `worker 0`, `worker solid_engine:0` or `scheduler`),
   `error_message` and the job.
-- The job in progress runs again: with Redis as soon as its worker is back, with SolidEngine at the end of its lease.
+- The job in progress runs again: with Redis it goes back to its channel before its worker starts again, with SolidEngine at the end of
+  its lease.
 
-A task that ends the whole process, for instance with `std::process::exit` or because it takes all the memory, ends its server too.
-Its job comes back, and may end the next server. With SolidEngine this stops after `max_failures`; with Redis, nothing limits it.
+### When a task ends its server each time
+
+A task can call `std::process::exit`, overflow its stack or take all the memory. With `panic = "abort"`, any panic does the same. Its
+server ends, another one takes the job back, and it happens again. Up to 0.3.0, nothing limited this in Redis, and a long job that
+ran next to it could never end. Since 0.4.0, a job comes back `max_crashes` times, 3 by default. After one crash more, it goes to the
+discarded jobs:
+
+```rust
+let config = Config::new("redis://127.0.0.1:6379/0").max_crashes(3); // None: it comes back each time, as up to 0.3.0
+
+if let Some(job) = client.catalog()?.discarded().find("7ec33ed5-1b77-4bde-8960-bd77231f10ef")? {
+    println!("{}", job.error().unwrap_or_default()); // its server has ended 4 times while it was running
+    job.requeue()?; // its crashes are forgotten
+}
+```
+
+**A crash is the end of a server, or of one of its workers, while it was running the job.** The one that takes the job back counts it,
+in the same script that moves the job:
+
+- The crashes of a job are in `solid_jobs:crashes:<id>`, one field for each claim. A call that is sent again, or two servers that take
+  back the same job, count one crash. A restart of all the servers changes nothing.
+- Redis forgets them 72 hours after the last one, and when the job is discarded.
+- The limit is the one of the server that ran the job.
+
+**A job is only discarded if it was running alone at its last crash.** Redis does not know which of the jobs in progress has ended the
+server. Once a job has reached the limit, and others were running at one of its crashes, it runs alone the next time:
+
+- The server that finds it takes no other job, gives those that it already runs 60 seconds to end, then runs it. The log says
+  `lets job … run alone`.
+- If it ends well, that was all. If its server ends, it is discarded.
+- After 60 seconds, the other workers go on. If the server ends later than that, next to other jobs, nothing is decided, and the job is
+  alone for twice as long the next time, up to 68 hours.
+- Two such jobs never run together on a server: the second one goes behind the others of its channel. The other servers go on as usual.
+
+So the jobs that ran next to the guilty one are not discarded with it. They run alone once, and end.
+
+**What is not counted**
+
+| What has happened | What becomes of the job |
+|---|---|
+| The server was told to stop, then its process was killed before the job had ended | It comes back. The server had marked its claims (`stopping`) |
+| A worker has failed by itself, and the server goes on | Only its own job counts, as if it had been alone |
+| The server was cut off from Redis or suspended, and goes on | The crash counts when another server takes the job back. Once this server ends its run, it withdraws the crash |
+| The job was only reserved, behind another one (`--prefetch` of Node.js) | It comes back |
+
+**What Redis cannot tell from a crash of the job.** These count for the jobs in progress. A job of which this is the last crash, and
+which was alone, is discarded by mistake. Its data are kept: publish it again.
+
+| What has happened | Remark |
+|---|---|
+| The host is lost, somebody sends `SIGKILL`, or the system ends the server because another process takes the memory | A long job needs four of them within 72 hours of each other |
+| A server ends again and again for a reason of its own, for example a faulty release | Repair it, then publish the jobs again. `max_crashes(None)` avoids it, but then nothing is counted at all |
+| An earlier job has left a thread or memory behind, and this ends the server | The jobs in progress pay for it |
+| The job had just ended: its acknowledgement goes with the next reservation | It counts as running, and runs a second time |
+| The server was told to stop while Redis did not answer | It cannot mark its claims. The log says `could not tell Redis that this server stops` |
+| The server has taken the job in the very moment of the stop | The mark can come too early |
+| The server is cut off from Redis for more than 60 seconds while it runs, alone, a job that has already reached the limit | The job is discarded although it goes on. Its acknowledgement is then refused, and logged |
+| Redis starts again on an old copy | The crashes since then are forgotten, like everything else |
+
+**What is kept.** The job is in `Catalog::discarded` as it was published, with `exception_type` (`SolidJobs::TooManyCrashes`),
+`exception_message` and `crash_count`. `requeue` publishes it again, and its count starts at zero. An error in the log names it.
+`after_final_failure` is not called: the code of the application may be what ends the servers.
+
+**The events.** `job.crashed` comes for each crash, with `crashes`, `max_crashes`, `jobs_in_progress` (how many jobs may have been the
+cause) and `abandoned`. `node_id` is the server that has ended, `reservation_id` and `attempt` are those of the claim. Then comes
+`job.recovered`, or `job.dead` with `error_class` and `error_message`.
+
+**With SolidEngine**, the engine counts, and differently. Each claim is an attempt, whether it ends with a failure or with a crash, and a
+job is dead after `max_failures + 1` attempts, 26 by default. The engine does not know which job was the cause: a crash costs an attempt
+to all the jobs that the server had claimed, with `prefetch(n)` also to those in its reserve. With `max_failures = 0`, the first crash
+ends them all. It emits no `job.dead` in these cases. On a server that also runs jobs of SolidEngine, one of these may have ended it: a
+job in Redis needs seven crashes more to be discarded.
+
+**Several versions at the same time.** They understand each other, also from one language to the other. Older servers count nothing and
+let no job run alone, so the limit only has its full effect once all servers are up to date. And when an old server takes back a part of
+the jobs of a new one that has crashed, the others look as if they had been alone.
+
+**Permissions in Redis.** If the Redis user of the server is restricted (ACL), allow it the keys `solid_jobs:crashes:*`. Without them, the
+jobs come back without a limit, and the log says so. If its commands are allowed one by one, it also needs `HGETALL`, `HLEN`, `HVALS`,
+`HEXISTS` and `PEXPIRE`: without them, the jobs of crashed servers do not come back.
 
 ## Catalog
 
@@ -288,7 +369,8 @@ for node in catalog.nodes()? {
 
 `job.enqueued`, `job.reserved`, `job.started`, `job.completed`, `job.failed`, `job.retry_scheduled`,
 `job.acknowledged`, `job.dead` via `Config::subscribe`. Task arguments never appear in them.
-With Redis also `job.journaled`, `job.recovered`, `job.quarantined` and `job.promotion_blocked`.
+With Redis also `job.journaled`, `job.crashed`, `job.recovered`, `job.quarantined` and `job.promotion_blocked`.
+`job.crashed`: see [When a task ends its server each time](#when-a-task-ends-its-server-each-time).
 `worker.degraded`: see [When a part of the server fails](#when-a-part-of-the-server-fails).
 
 ## Tests

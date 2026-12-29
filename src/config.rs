@@ -104,6 +104,9 @@ pub struct Config {
     pub poll_interval: Duration,
     /// Redis keeps each job until it is finished, so that it is not lost with its server. Without it, a job costs less.
     pub reliable_fetch: bool,
+    /// How many times a job in Redis comes back after its server has ended while it was running. After one more, it goes to the
+    /// discarded jobs. None: each time.
+    pub max_crashes: Option<u32>,
     /// How many discarded jobs Redis keeps, and how long.
     pub discarded_limit: usize,
     pub discarded_retention: Duration,
@@ -139,6 +142,7 @@ impl Default for Config {
                 .unwrap_or_else(|| vec!["ruby".into()]),
             poll_interval: Duration::from_secs(5),
             reliable_fetch: true,
+            max_crashes: Some(3),
             discarded_limit: 10_000,
             discarded_retention: Duration::from_secs(180 * 24 * 60 * 60),
             logger: None,
@@ -241,6 +245,12 @@ impl Config {
         self
     }
 
+    /// See [`Self::max_crashes`]: a number, or `None`.
+    pub fn max_crashes(mut self, limit: impl Into<Option<u32>>) -> Self {
+        self.max_crashes = limit.into();
+        self
+    }
+
     pub fn discarded(mut self, limit: usize, retention: Duration) -> Self {
         self.discarded_limit = limit;
         self.discarded_retention = retention;
@@ -259,6 +269,11 @@ impl Config {
             Some(logger) => drop(catch_unwind(AssertUnwindSafe(|| logger(level, message)))),
             None => eprintln!("solid-jobs: {message}"),
         }
+    }
+
+    /// Those of the discarded jobs up to this rank are too many.
+    pub(crate) fn last_discarded_rank(&self) -> i64 {
+        -(self.discarded_limit.min(i64::MAX as usize - 1) as i64 + 1)
     }
 
     /// The name of the backend of `url`.

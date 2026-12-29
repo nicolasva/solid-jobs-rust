@@ -1,19 +1,35 @@
-//! Gives back the jobs that the servers that are gone had taken.
+//! Gives back the jobs that the servers that are gone had taken, and abandons those that end their server each time.
 
 use super::barrier::{self, Barrier};
 use super::job::Job;
 use super::keyspace;
 use super::quarantine::{self, Owner};
 use super::scripts::RESTORE_ONE;
-use super::server::{Notices, Shared};
+use super::server::{notification, Notices, Shared};
 use super::value::{command, Fits, Reply};
 use crate::config::Level;
+use crate::envelope::now_ms;
 use crate::error::{Error, RedisFailure, Result};
-use crate::instrumentation::Event;
+use crate::instrumentation::{Event, Notification};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 const CLAIMED: &str = ":claimed:";
+
+/// How long a crash counts after the last one.
+const MEMORY_MS: u64 = 72 * 60 * 60 * 1_000;
+
+/// What the discarded jobs and the events say of a job that is abandoned: the same in all languages.
+const ABANDONED: &str = "SolidJobs::TooManyCrashes";
+
+/// Why a claim is given back.
+#[derive(Clone, Copy)]
+enum End<'a> {
+    /// Its server has ended: the script finds out how many jobs may be the cause.
+    OfServer,
+    /// Only its worker has, and the job in progress with this claim is the only cause.
+    OfWorker(Option<&'a str>),
+}
 
 /// The time since the last beat of a server, without a limit if there is none.
 ///
@@ -61,13 +77,21 @@ impl Recovery<'_> {
                 Ok(false) => {}
                 Ok(true) => {
                     for (source, executor) in lists {
-                        recovered += self.restore(source, Owner { claims: &keyspace::claims(identity), executor })?;
+                        recovered += self.restore(source, identity, executor)?;
                     }
                 }
                 Err(error) => self.refused(&keyspace::node(identity), error)?,
             }
         }
         Ok(recovered)
+    }
+
+    /// Takes back what a worker of this server has left when it failed, before it starts again. `job` is the claim of the job
+    /// that it had in progress.
+    pub(crate) fn give_back(&mut self, worker: usize, job: Option<&str>) -> Result<()> {
+        let (identity, executor) = (self.shared.identity.clone(), worker.to_string());
+        let source = keyspace::claimed(&identity, &executor);
+        self.restore_oldest(&source, &identity, &executor, End::OfWorker(job)).map(drop).or_else(|error| self.refused(&source, error))
     }
 
     /// The claimed lists of each server, with their worker.
@@ -107,12 +131,12 @@ impl Recovery<'_> {
     }
 
     /// A list that Redis refuses to move does not stop the others.
-    fn restore(&mut self, source: &str, owner: Owner) -> Result<usize> {
+    fn restore(&mut self, source: &str, identity: &str, executor: &str) -> Result<usize> {
         let mut restored = 0;
         let mut work = || -> Result<()> {
             // Only as many jobs as the list has now: a server that is judged dead by mistake goes on taking some.
             for _ in 0..self.shared.pool.call(command!("LLEN", source))?.int().fits("LLEN")? {
-                restored += usize::from(self.restore_oldest(source, owner)?);
+                restored += usize::from(self.restore_oldest(source, identity, executor, End::OfServer)?);
             }
             Ok(())
         };
@@ -122,8 +146,10 @@ impl Recovery<'_> {
         Ok(restored)
     }
 
-    fn restore_oldest(&mut self, source: &str, owner: Owner) -> Result<bool> {
-        let shared = self.shared;
+    /// Returns false if the job does not come back: something else than a job was there, it is abandoned, or another server has
+    /// been faster.
+    fn restore_oldest(&mut self, source: &str, identity: &str, executor: &str, end: End) -> Result<bool> {
+        let (shared, claims) = (self.shared, keyspace::claims(identity));
         let Some(payload) = shared.pool.call(command!("LINDEX", source, -1i64))?.bytes() else { return Ok(false) };
         let job = Job::read(&payload).and_then(|job| match job.text("channel") {
             Some(channel) => Ok((job, channel)),
@@ -132,7 +158,7 @@ impl Recovery<'_> {
         let (job, channel) = match job {
             Ok(found) => found,
             Err(reason) => {
-                quarantine::from_list(shared, source, &payload, reason, Some(owner))?;
+                quarantine::from_list(shared, source, &payload, reason, Some(Owner { claims: &claims, executor }))?;
                 let message =
                     format!("moved an entry of {source} to the quarantine ({reason}); inspect it with Catalog::quarantined");
                 self.report(&format!("quarantined {source}"), Level::Warning, message);
@@ -141,18 +167,85 @@ impl Recovery<'_> {
         };
         // As the claims name it: without a publication field (another program), the bytes of the job do.
         let barrier = Barrier::of(job.text(barrier::FIELD).unwrap_or_else(|| super::sha1(&payload)));
-        let keys = [source, &keyspace::channel(&channel), &barrier.key, owner.claims];
-        let arguments =
-            vec![(&payload).into(), (&barrier.owner).into(), barrier::TIMEOUT_MS.into(), owner.executor.into()];
-        if RESTORE_ONE.run_safely(&shared.pool, &keys, arguments)?.int().fits("EVAL")? != 1 {
+        let claim = shared.pool.call(command!("HGET", &claims, executor))?.bytes().unwrap_or_default();
+        let claim = Job::object(&claim).unwrap_or_default();
+        let token = claim.text("claim_token").unwrap_or_default();
+        let jobs = match end {
+            End::OfServer => "",
+            End::OfWorker(cause) if cause == Some(&token) => "1",
+            End::OfWorker(_) => "0",
+        };
+        let (now, config) = (super::now(), &shared.config);
+        let keys = [source, &keyspace::channel(&channel), &barrier.key, &claims, keyspace::ATTEMPTS];
+        let arguments = vec![
+            (&payload).into(),
+            (&barrier.owner).into(),
+            barrier::TIMEOUT_MS.into(),
+            executor.into(),
+            (&token).into(),
+            keyspace::crashes(&job.id()).into(),
+            MEMORY_MS.into(),
+            jobs.into(),
+            keyspace::DISCARDED.into(),
+            now.into(),
+            (now - config.discarded_retention.as_secs_f64()).into(),
+            config.last_discarded_rank().into(),
+            now_ms().into(),
+            job.id().into(),
+        ];
+        let reply = RESTORE_ONE.run_safely(&shared.pool, &keys, arguments)?;
+        if reply == Reply::Int(0) {
             return Ok(false);
         }
-        shared.emit(Event::Recovered, |event| super::server::notification(event, &job, &channel));
+        let numbers = reply.list().and_then(|items| items.iter().map(Reply::int).collect::<Option<Vec<_>>>());
+        let [outcome, crashes, jobs] = numbers.and_then(|numbers| numbers.try_into().ok()).fits("EVAL")?;
+
+        let mut about = notification(Event::Dead, &job, &channel);
+        about.node_id = Some(identity.into());
+        about.reservation_id = Some(token);
+        about.attempt = claim.number("attempt").map(|attempt| attempt as u32);
+        about.worker_id = executor.split(|character: char| !character.is_ascii_digit()).next().and_then(|id| id.parse().ok());
+        if jobs < 0 {
+            let message = format!(
+                "cannot count the crashes of its jobs, because Redis refuses the keys {}*: a job that ends its server each time \
+                 comes back without a limit",
+                keyspace::CRASHES_PREFIX
+            );
+            self.report("uncounted", Level::Warning, message);
+        } else if jobs > 0 {
+            shared.emit(Event::Crashed, |event| Notification {
+                event,
+                crashes: Some(crashes as u32),
+                max_crashes: claim.number("max_crashes").map(|limit| limit as u32),
+                jobs_in_progress: Some(jobs as u32),
+                abandoned: Some(outcome == 2),
+                ..about.clone()
+            });
+        }
+        if outcome == 2 {
+            self.abandoned(about, crashes);
+            return Ok(false);
+        }
+        shared.emit(Event::Recovered, |event| notification(event, &job, &channel));
         if let Err(error) = barrier::release(&shared.pool, &[barrier]) {
             let message = format!("could not release a job that is given back, it waits until its barrier expires: {error}");
             shared.config.log(Level::Warning, &message);
         }
         Ok(true)
+    }
+
+    /// The code of the application does not run here: it may be what ends the servers.
+    fn abandoned(&self, about: Notification, crashes: i64) {
+        let reason = format!("its server has ended {crashes} times while it was running");
+        let (id, task) = (&about.job_id, &about.job_class);
+        let message = format!("has abandoned job {id} ({task}): {reason}; inspect it with Catalog::discarded");
+        self.shared.config.log(Level::Error, &message);
+        self.shared.emit(Event::Dead, |event| Notification {
+            event,
+            error_class: Some(ABANDONED.into()),
+            error_message: Some(reason),
+            ..about
+        });
     }
 
     /// An error that Redis answers concerns this key only, any other one all of them.

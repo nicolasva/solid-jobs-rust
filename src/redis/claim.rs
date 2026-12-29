@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 const PAUSE: Duration = Duration::from_millis(250);
 const PAUSED_CHANNELS_EVERY: Duration = Duration::from_secs(5);
 
+/// On a server that also works for another backend, a job that is alone in Redis is not alone in the process. It takes so many
+/// crashes more to abandon it.
+const DOUBT: &str = "7";
+
 /// A job that has left its channel.
 #[derive(Clone, Debug)]
 pub(crate) struct Record {
@@ -173,16 +177,25 @@ impl Claims {
         };
         let token = super::token();
         let keys = [source, claimed, claims, keyspace::ATTEMPTS];
+        let limit = self.shared.config.max_crashes.map(|limit| limit.to_string()).unwrap_or_default();
         let mut arguments: Vec<Arg> = vec![
             (&token).into(),
             (&self.shared.identity).into(),
             (&self.executor).into(),
             super::now().into(),
             keyspace::PUBLICATION_PREFIX.into(),
+            limit.into(),
         ];
+        match &self.pending {
+            Some(finished) => arguments.extend([(&finished.payload).into(), token_of(finished), finished.job.id().into()]),
+            None if self.shared.mixed => arguments.extend(["", "", ""].map(Arg::from)),
+            None => {}
+        }
+        if self.shared.mixed {
+            arguments.push(DOUBT.into());
+        }
         let reply = match &self.pending {
-            Some(finished) => {
-                arguments.extend([(&finished.payload).into(), token_of(finished), finished.job.id().into()]);
+            Some(_) => {
                 let reply = ACK_AND_RESERVE.run(&self.shared.pool, &keys, arguments)?;
                 let mut parts = reply.list().fits("EVAL")?.into_iter();
                 let acknowledged = parts.next().and_then(|part| part.int()).fits("EVAL")?;
@@ -202,12 +215,29 @@ impl Claims {
                 match parts.next() {
                     Some(attempt) => {
                         let attempt = attempt.int().fits("EVAL")? as u32;
+                        if let Some(crashes) = parts.next().and_then(|crashes| crashes.int()) {
+                            self.report_suspect(&payload, crashes);
+                        }
+                        if attempt == 0 {
+                            return Ok(Found::Nothing);
+                        }
                         self.record(payload, Some(name_of(source)), Some((token, attempt)))
                     }
                     None => self.set_aside(&payload, quarantine::refusal_of(&payload), false, Some(source)),
                 }
             }
         }
+    }
+
+    fn report_suspect(&self, payload: &[u8], crashes: i64) {
+        let job = Job::read(payload).unwrap_or_default();
+        let message = format!(
+            "lets job {} ({}) run alone, this server takes no other one for a while: it was running each of the {crashes} times \
+             that its server has ended",
+            job.id(),
+            job.text("task").unwrap_or_default()
+        );
+        self.shared.config.log(Level::Warning, &message);
     }
 
     /// The claim of a job that has left its channel. Redis can read documents that Rust refuses: they are set aside.
@@ -331,6 +361,13 @@ impl Claims {
     pub(crate) fn look_for_paused_channels_again(&mut self) {
         self.refresh_paused_at = Instant::now();
     }
+}
+
+/// Another server has taken this job back while this one was cut off from Redis, and has counted a crash that did not happen. If
+/// this fails, it counts for some days.
+pub(crate) fn withdraw_crash(shared: &Shared, record: &Record) {
+    let withdrawal = command!("HDEL", keyspace::crashes(&record.job.id()), token_of(record)).idempotent();
+    let _ = shared.pool.call(withdrawal);
 }
 
 fn token_of(record: &Record) -> Arg {

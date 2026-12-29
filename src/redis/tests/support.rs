@@ -518,7 +518,11 @@ impl Taker {
     }
 
     pub(super) fn called(config: Config, identity: &str) -> Self {
-        Self { claims: Claims::new(shared(config, |shared| shared.identity = identity.into()), 0) }
+        Self::on(&shared(config, |shared| shared.identity = identity.into()), 0)
+    }
+
+    pub(super) fn on(shared: &Arc<Shared>, worker: usize) -> Self {
+        Self { claims: Claims::new(shared.clone(), worker) }
     }
 
     pub(super) fn next(&mut self) -> Option<Record> {

@@ -37,6 +37,7 @@ impl Conductor {
             let routes = client.routes.clone().ok_or(Error::NotSupported("redis"))?;
             let mut shared = Shared::new(client.config.clone(), routes, &name, channels, registry.clone())?;
             (shared.paused, shared.interrupted) = (paused.clone(), interrupted.clone());
+            shared.mixed = !engines.is_empty();
             shared.counters = counters.clone();
             Server::start(shared)
         });

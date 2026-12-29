@@ -9,6 +9,7 @@ pub(crate) const DISCARDED: &str = "solid_jobs:discarded";
 pub(crate) const NODES: &str = "solid_jobs:nodes";
 pub(crate) const ATTEMPTS: &str = "solid_jobs:attempts";
 pub(crate) const PUBLICATION_PREFIX: &str = "solid_jobs:publication:";
+pub(crate) const CRASHES_PREFIX: &str = "solid_jobs:crashes:";
 pub(crate) const PROCESSED: &str = "solid_jobs:metrics:processed";
 pub(crate) const FAILED: &str = "solid_jobs:metrics:failed";
 pub(crate) const CHANNEL_PREFIX: &str = "solid_jobs:channel:";
@@ -34,6 +35,11 @@ pub(crate) fn node_work(identity: &str) -> String {
 
 pub(crate) fn node_signals(identity: &str) -> String {
     format!("{PREFIX}:node:{identity}:signals")
+}
+
+/// The servers that have ended while this job was running, see [`super::scripts::RESTORE_ONE`].
+pub(crate) fn crashes(job: &str) -> String {
+    format!("{CRASHES_PREFIX}{job}")
 }
 
 pub(crate) fn claims(identity: &str) -> String {

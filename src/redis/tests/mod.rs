@@ -6,6 +6,7 @@ mod support;
 mod catalog;
 mod claim;
 mod command_line;
+mod crash_limit;
 mod gateway;
 mod lost_replies;
 mod recovery;
